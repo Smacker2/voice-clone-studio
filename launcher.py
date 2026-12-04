@@ -278,7 +278,7 @@ def open_desktop_window(url: str) -> bool:
         windowframe.STATE.update(mode="custom" if use_custom else "native",
                                  note=None if use_custom else why_not)
         if _plat().startswith("win"):
-            windowframe.apply_dwm_later("Phantom Voices")
+            windowframe.apply_dwm_later("Phantom Voices", theme=windowframe.load_settings(data).get("theme"))
         t0 = time.time()
         try:
             webview.start(**supported(webview.start, start_kw))

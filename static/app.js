@@ -309,7 +309,7 @@
       });
       if (!(sample && sample.id === v.id)) mk("Use this voice", async () => { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); });
       mk("🎓 Train this voice", () => openTrain(v));
-      mk("⬇ Export", () => openExport(v));
+      mk("📦 Export voice", () => openBundle(v));
       mk("✎ Rename", () => startRename(v, nameRow, nm));
       mk("🗑 Delete", () => confirmDelete(v), "danger");
       card.onclick = async () => { if (!(sample && sample.id === v.id)) { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); } };
@@ -597,7 +597,9 @@
       else if (m.type === "notice") engineNotice(m.message);
       else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); startMic(); refreshEngine(); }
       else if (m.type === "suggest") showSuggest(m);
-      else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
+      else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.bypass) liveState("ready", "Live · effect OFF (clean mic)"); else if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
+      else if (m.type === "fx") { try { renderFx(m); } catch (e) {} }
+      else if (m.type === "bypassed") { /* converted while the effect was switched off: dropped */ }
       else if (m.type === "phrase") {
         pending = m; phrases++; lat.push(m.latency_ms);
         $("latLast").textContent = (m.latency_ms / 1000).toFixed(1) + " s"; $("latConv").textContent = (m.convert_ms / 1000).toFixed(1) + " s";
@@ -1021,7 +1023,10 @@
     try {
       const d = await api("/api/devices");
       const sel = $("deviceSel"); sel.innerHTML = "";
-      d.devices.forEach(x => { const o = document.createElement("option"); o.value = x.id; o.textContent = x.label; sel.appendChild(o); });
+      d.devices.forEach(x => { const o = document.createElement("option"); o.value = x.id; o.textContent = x.label; if (x.disabled) o.disabled = true; sel.appendChild(o); });
+      const an = d.amd_notice;   // 1.4.3: AMD card present, no CUDA: say so (no AMD backend yet)
+      ["amdNote", "amdNote2"].forEach(id => { const el = $(id); if (!el) return; el.hidden = !an; if (an) el.textContent = an.text; });
+      if (d.amd === null) setTimeout(loadDevices, 5000);
       sel.value = d.selected;
       const p = d.pick || {};
       $("deviceNote").textContent = (p.note ? p.note + " " : "") + (d.detect_error && !(d.devices.length > 2) ? "GPU detection: " + d.detect_error : "")
@@ -1572,6 +1577,365 @@
       catch (e) { $("winFrameNote").textContent = e.message; $("winFrameToggle").checked = !$("winFrameToggle").checked; }
     };
   })();
+
+  // ------------------------------------------------------------ 1.4.3: Settings menu (title bar / header)
+  const smMenu = $("settingsMenu"), smScrim = $("settingsScrim");
+  function smShow(sec) {
+    document.querySelectorAll("#smNav button").forEach(b => b.classList.toggle("on", b.dataset.sec === sec));
+    document.querySelectorAll(".sm-sec").forEach(x => { x.hidden = x.dataset.sec !== sec; });
+    try { sessionStorage.setItem("pvSmSec", sec); } catch (e) {}
+    if (sec === "uninstall") return;
+  }
+  function openSettings(sec) {
+    smMenu.hidden = false; smScrim.hidden = false; $("tbSettings").setAttribute("aria-expanded", "true");
+    smShow(sec || sessionStorage.getItem("pvSmSec") || "appearance");
+    loadSyncSettings(); loadHotkey(); loadAbout();
+  }
+  function closeSettings() { smMenu.hidden = true; smScrim.hidden = true; $("tbSettings").setAttribute("aria-expanded", "false"); hkStopCapture(); }
+  window.pvOpenSettings = openSettings;
+  $("tbSettings").onclick = () => smMenu.hidden ? openSettings() : closeSettings();
+  $("hdrSettings").onclick = () => openSettings();
+  $("smClose").onclick = closeSettings; smScrim.onclick = closeSettings;
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !smMenu.hidden && !hkCapturing) closeSettings(); });
+  document.querySelectorAll("#smNav button").forEach(b => b.onclick = () => smShow(b.dataset.sec));
+  document.addEventListener("click", (e) => { const a = e.target.closest("[data-open-settings]"); if (a) { e.preventDefault(); openSettings(a.dataset.openSettings); } });
+  async function loadAbout() {
+    try { const u = await api("/api/uninstall"); $("aboutData").textContent = "Data folder: " + u.data_dir + " · Program folder: " + u.install_dir; } catch (e) {}
+    try { const v = await api("/api/version"); $("aboutVer").textContent = "Phantom Voices " + v.version; $("smVer").textContent = "v" + v.version; } catch (e) {}
+  }
+
+  // ------------------------------------------------------------ 1.4.3: themes
+  let themeList = [], themeCur = document.documentElement.dataset.theme || "phantom";
+  function applyTheme(t) {
+    themeCur = t || "phantom";
+    if (themeCur === "phantom") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = themeCur;
+    try { localStorage.setItem("pvTheme", themeCur === "phantom" ? "" : themeCur); } catch (e) {}
+    document.querySelectorAll(".theme-card").forEach(c => c.classList.toggle("on", c.dataset.theme === themeCur));
+    const t0 = themeList.find(x => x.id === themeCur); if (t0) $("themeNote").textContent = "Current: " + t0.label;
+  }
+  function renderThemes() {
+    const g = $("themeGrid"); g.innerHTML = "";
+    themeList.forEach(t => {
+      const b = document.createElement("button"); b.type = "button"; b.className = "theme-card"; b.dataset.theme = t.id;
+      b.innerHTML = '<span class="sw"><i></i><i></i><i></i></span><span></span>';
+      const sw = b.querySelectorAll(".sw i"); sw[0].style.background = t.caption; sw[1].style.background = t.accent; sw[2].style.background = t.dark ? "#ffffff22" : "#00000018";
+      b.lastChild.textContent = t.label; b.onclick = () => setTheme({ theme: t.id }); g.appendChild(b);
+    });
+    applyTheme(themeCur);
+  }
+  async function setTheme(body) {
+    try { const w = await api("/api/appearance", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); applyTheme(w.theme); }
+    catch (e) { $("themeNote").textContent = e.message; }
+  }
+  $("themeNext").onclick = () => setTheme({ action: "next" });
+  $("themeRandom").onclick = () => setTheme({ action: "random" });
+  fetch("/api/window").then(r => r.json()).then(w => { themeList = w.themes || []; renderThemes(); applyTheme(w.theme); }).catch(() => {});
+
+  // ------------------------------------------------------------ 1.4.3: live effect on/off + hotkey
+  let fxState = { enabled: true }, hkState = null, hkCapturing = false, hkLastToggles = null;
+  function beep(on) {
+    try { const c = new (window.AudioContext || window.webkitAudioContext)(); const o = c.createOscillator(), g = c.createGain();
+      o.connect(g); g.connect(c.destination); g.gain.value = 0.06; o.frequency.setValueAtTime(on ? 660 : 990, c.currentTime); o.frequency.setValueAtTime(on ? 990 : 520, c.currentTime + 0.07);
+      o.start(); o.stop(c.currentTime + 0.15); o.onended = () => c.close(); } catch (e) {}
+  }
+  function renderFx(fx) {
+    if (fx) fxState = fx;
+    const on = fxState.enabled !== false;
+    const key = (hkState && hkState.binding) || "";
+    ["fxSwitch", "smFxSwitch"].forEach(id => $(id).setAttribute("aria-checked", on ? "true" : "false"));
+    $("fxLabel").textContent = on ? "Effect ON · converting your voice" : "Effect OFF · clean mic (bypass)";
+    $("smFxLabel").textContent = on ? "ON · converting your voice" : "OFF · clean mic passed through";
+    [["tbFx", "tbFxText", "tbFxKey"], ["hdrFx", "hdrFxText", "hdrFxKey"]].forEach(([b, t, k]) => {
+      $(b).classList.toggle("fx-off", !on); $(t).textContent = on ? "FX ON" : "FX OFF"; $(k).textContent = key;
+      $(b).title = (on ? "Live effect ON" : "Live effect OFF (bypass)") + (key ? " · hotkey " + key : "") + ". Click to switch.";
+    });
+    $("fxKey").textContent = key || "none";
+    $("fxKeyNote").textContent = hkState ? (hkState.registered ? "(works in the background)" : hkState.global ? (hkState.error ? "(not active: " + hkState.error + ")" : "(off)") : "(while this window is focused)") : "";
+  }
+  async function fxToggle(fromKey) {
+    try { const j = await api("/api/livefx", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toggle: true }) });
+      hkState = j; hkLastToggles = j.fx.toggles; renderFx(j.fx); renderHk(); if (j.beep) beep(j.fx.enabled); } catch (e) {}
+  }
+  ["fxSwitch", "smFxSwitch", "tbFx", "hdrFx"].forEach(id => $(id).onclick = () => fxToggle(false));
+  function renderHk() {
+    if (!hkState) return;
+    if (!hkCapturing) $("hkField").textContent = hkState.binding || "Not set";
+    $("hkEnabled").checked = !!hkState.enabled; $("hkBeep").checked = !!hkState.beep;
+    const st = $("hkStatus");
+    if (!hkState.binding) { st.textContent = "No hotkey. Click the field and press a combination."; st.className = "small muted"; }
+    else if (hkState.rejected) { st.textContent = "Couldn't use " + hkState.rejected.binding + ": " + hkState.rejected.error + " Kept " + hkState.binding + "."; st.className = "small un-bad"; }
+    else if (!hkState.global) { st.textContent = hkState.note; st.className = "small muted"; }
+    else if (!hkState.enabled) { st.textContent = "Global hotkey is off."; st.className = "small muted"; }
+    else if (hkState.registered) { st.textContent = "✓ " + hkState.binding + " works anywhere, even when the app is minimized."; st.className = "small un-ok"; }
+    else { st.textContent = "Not active: " + (hkState.error || "unknown problem"); st.className = "small un-bad"; }
+    renderFx(hkState.fx);
+  }
+  async function loadHotkey() { try { hkState = await api("/api/livefx"); if (hkLastToggles !== null && hkState.fx.toggles !== hkLastToggles && hkState.fx.source === "hotkey" && !hkState.global && hkState.beep) beep(hkState.fx.enabled); hkLastToggles = hkState.fx.toggles; renderHk(); } catch (e) {} }
+  async function hkSave(body) {
+    try { hkState = await api("/api/hotkey", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); renderHk(); }
+    catch (e) { $("hkStatus").textContent = e.message; $("hkStatus").className = "small un-bad"; }
+  }
+  const CODE_KEYS = { Space: "Space", Enter: "Enter", Tab: "Tab", Backspace: "Backspace", Insert: "Insert", Delete: "Delete", Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
+    ArrowLeft: "Left", ArrowUp: "Up", ArrowRight: "Right", ArrowDown: "Down", Pause: "Pause", ScrollLock: "ScrollLock", PrintScreen: "PrintScreen", NumpadAdd: "NumAdd", NumpadSubtract: "NumSubtract",
+    NumpadMultiply: "NumMultiply", NumpadDivide: "NumDivide", NumpadDecimal: "NumDecimal", Minus: "Minus", Equal: "Equal", Comma: "Comma", Period: "Period", Slash: "Slash", Semicolon: "Semicolon",
+    Quote: "Quote", BracketLeft: "BracketLeft", BracketRight: "BracketRight", Backslash: "Backslash", Backquote: "Backquote" };
+  function comboFromEvent(e) {
+    let k = null; const c = e.code || "";
+    if (/^Key[A-Z]$/.test(c)) k = c.slice(3); else if (/^Digit\d$/.test(c)) k = c.slice(5); else if (/^F\d{1,2}$/.test(c)) k = c;
+    else if (/^Numpad\d$/.test(c)) k = "Num" + c.slice(6); else k = CODE_KEYS[c] || null;
+    if (!k) return null;
+    const mods = []; if (e.ctrlKey) mods.push("Ctrl"); if (e.altKey) mods.push("Alt"); if (e.shiftKey) mods.push("Shift"); if (e.metaKey) mods.push("Win");
+    return mods.concat([k]).join("+");
+  }
+  window.pvComboFromEvent = comboFromEvent;
+  function hkStopCapture() { hkCapturing = false; $("hkField").classList.remove("capturing"); renderHk(); }
+  $("hkField").onclick = () => { hkCapturing = true; $("hkField").classList.add("capturing"); $("hkField").textContent = "Press keys… (Esc cancels)"; $("hkField").focus(); };
+  $("hkField").addEventListener("blur", () => { if (hkCapturing) hkStopCapture(); });
+  document.addEventListener("keydown", (e) => {
+    if (hkCapturing) {
+      e.preventDefault(); e.stopPropagation();
+      if (e.key === "Escape") { hkStopCapture(); return; }
+      if (["Control", "Alt", "Shift", "Meta", "OS"].includes(e.key)) { $("hkField").textContent = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean).join("+") + "+…"; return; }
+      const combo = comboFromEvent(e); hkCapturing = false; $("hkField").classList.remove("capturing");
+      if (!combo) { $("hkStatus").textContent = "That key can't be used. Try another."; return; }
+      $("hkField").textContent = combo; hkSave({ binding: combo }); return;
+    }
+    // in-window fallback (always on; the global hotkey also covers the focused window on Windows, so skip then)
+    if (hkState && hkState.binding && !(hkState.registered) && hkState.enabled) {
+      const combo = comboFromEvent(e);
+      if (combo && combo === hkState.binding) { e.preventDefault(); fxToggle(true); }
+    }
+  }, true);
+  $("hkClear").onclick = () => hkSave({ clear: true });
+  $("hkDefault").onclick = () => hkSave({ binding: "Ctrl+Alt+V" });
+  $("hkEnabled").onchange = () => hkSave({ enabled: $("hkEnabled").checked });
+  $("hkBeep").onchange = () => hkSave({ beep: $("hkBeep").checked });
+  loadHotkey();
+  setInterval(loadHotkey, 1500);   // the hotkey can flip the effect while the window is in the background
+
+  // ------------------------------------------------------------ 1.4.3: Export voice (.pvoice)
+  let bxVoice = null, bxFolderDefault = "";
+  async function openBundle(v) {
+    bxVoice = v; $("bxName").textContent = v.name; $("bxError").hidden = true; $("bxResult").textContent = "";
+    $("bxDownload").hidden = true; $("bxReveal").hidden = true; $("bxGo").disabled = false; $("bxSync").disabled = false;
+    const t = v.trained;
+    $("bxModel").checked = !!t; $("bxModel").disabled = !t;
+    $("bxModelNote").textContent = t ? "(about " + t.size_mb + " MB, " + t.steps + " steps)" : "(not trained yet)";
+    let libn = 0; try { if (!libData) libData = await api("/api/library"); libn = libData.items.filter(it => it.voice === v.id && it.role !== "sample").length; } catch (e) {}
+    $("bxLib").checked = libn > 0; $("bxLib").disabled = libn === 0; $("bxLibNote").textContent = libn ? "(" + libn + " stored recording" + (libn === 1 ? "" : "s") + ")" : "(none)";
+    const ul = $("bxContents"); ul.innerHTML = "";
+    ["Voice sample and the prepared reference", "Voice name and settings", t ? "Trained Seed-VC model" : null, libn ? "Library: " + libn + " recording(s), linked to this voice" : null].filter(Boolean).forEach(x => { const li = document.createElement("li"); li.textContent = x; ul.appendChild(li); });
+    if (!bxFolderDefault) { try { bxFolderDefault = (await api("/api/export/folder")).folder; } catch (e) { bxFolderDefault = ""; } }
+    if (!$("bxFolder").value) $("bxFolder").value = bxFolderDefault;
+    let sync = null; try { sync = await api("/api/sync"); } catch (e) {}
+    $("bxSync").disabled = !(sync && sync.folder); $("bxSync").title = sync && sync.folder ? "Save to " + sync.folder : "Choose a sync folder in Settings → Voices & sync first";
+    $("bundleDlg").showModal();
+  }
+  async function bxRun(target) {
+    $("bxError").hidden = true; $("bxGo").disabled = true; $("bxSync").disabled = true; $("bxResult").textContent = "Exporting…";
+    try {
+      const j = await api("/api/voices/" + bxVoice.id + "/bundle", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, folder: $("bxFolder").value, include_model: $("bxModel").checked, include_library: $("bxLib").checked }) });
+      $("bxResult").textContent = "✓ Saved " + j.name + " (" + fmtMB(j.bytes) + ", " + j.files + " files) to " + j.folder + (target === "sync" ? ". Your other computers will show it under Available to import." : ".");
+      $("bxDownload").href = j.url; $("bxDownload").hidden = false; $("bxReveal").hidden = false; $("bxReveal").dataset.name = j.name;
+      if (target === "sync") refreshSync();
+    } catch (e) { $("bxResult").textContent = ""; $("bxError").textContent = e.message; $("bxError").hidden = false; }
+    $("bxGo").disabled = false; $("bxSync").disabled = false;
+  }
+  $("bxGo").onclick = () => bxRun("folder");
+  $("bxSync").onclick = () => bxRun("sync");
+  $("bxClose").onclick = () => $("bundleDlg").close();
+  $("bxChatterbox").onclick = () => { $("bundleDlg").close(); openExport(bxVoice); };
+  $("bxReveal").onclick = async () => { try { await api("/api/bundles/" + encodeURIComponent($("bxReveal").dataset.name) + "/reveal", { method: "POST" }); } catch (e) { $("bxError").textContent = e.message; $("bxError").hidden = false; } };
+  window.pvOpenBundle = openBundle;
+
+  // ------------------------------------------------------------ 1.4.3: Import voice + name clashes
+  let clashResolve = null;
+  function askClash(res) {
+    const c = res.clash, m = res.manifest || {};
+    $("clashTitle").textContent = c.kind === "same_voice" ? "“" + c.name + "” is already on this computer" : "You already have a voice named “" + c.name + "”";
+    $("clashText").textContent = (c.kind === "same_voice" ? "This file is the same voice" : "This file holds a different voice with that name") +
+      (m.exported_from ? ", exported on " + m.exported_from : "") + (m.exported_at ? " (" + new Date(m.exported_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + ")" : "") +
+      ". Keep both (the imported one gets a new name) or replace the existing voice (a backup of it is saved in the data folder under import-backups).";
+    $("clashDlg").showModal();
+    return new Promise(r => { clashResolve = r; });
+  }
+  ["clashCancel", "clashRename", "clashReplace"].forEach(id => $(id).onclick = () => { $("clashDlg").close(); const r = clashResolve; clashResolve = null; if (r) r({ clashCancel: "cancel", clashRename: "rename", clashReplace: "overwrite" }[id]); });
+  function importDone(j, msgEl) {
+    const v = j.voice;
+    msgEl.textContent = "✓ Imported “" + v.name + "”" + (j.trained ? " with its trained model" : "") + (j.library_items ? " and " + j.library_items + " Library recording(s)" : "") + (j.renamed ? " (renamed)" : "") + (j.replaced ? " (replaced the old copy)" : "") + ". It is now the active voice.";
+    refreshCatalog(); loadLibrary(); refreshSync();
+  }
+  async function importFile(f) {
+    const msg = $("importMsg"); msg.textContent = "Checking " + f.name + "…";
+    const fd = new FormData(); fd.append("file", f); fd.append("on_clash", "ask");
+    try {
+      let j = await api("/api/bundles/import", { method: "POST", body: fd });
+      if (j.status === "clash") {
+        const ans = await askClash(j);
+        j = await api("/api/bundles/import/" + j.token, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on_clash: ans }) });
+        if (j.status === "cancelled") { msg.textContent = "Import cancelled."; return; }
+      }
+      importDone(j, msg);
+    } catch (e) { msg.textContent = "Couldn't import " + f.name + ": " + e.message; }
+  }
+  $("importBtn").onclick = () => $("importFile").click();
+  $("smImport").onclick = () => { closeSettings(); $("importFile").click(); };
+  $("importFile").onchange = () => { const f = $("importFile").files[0]; $("importFile").value = ""; if (f) importFile(f); };
+  $("catalogCard").addEventListener("dragover", (e) => { if ([...(e.dataTransfer.items || [])].some(i => i.kind === "file")) e.preventDefault(); });
+  $("catalogCard").addEventListener("drop", (e) => { const f = [...(e.dataTransfer.files || [])].find(x => x.name.toLowerCase().endsWith(".pvoice")); if (f) { e.preventDefault(); importFile(f); } });
+
+  // ------------------------------------------------------------ 1.4.3: sync folder
+  let syncCfg = null, syncTimer = 0;
+  const SST = { new: "New", newer: "Newer than yours", same: "Up to date", older: "Yours is newer", invalid: "Can't be used" };
+  function renderSync(scan) {
+    const ul = $("syncList"); ul.innerHTML = ""; $("syncError").hidden = true;
+    if (!scan || !scan.folder) { $("syncInfo").hidden = false; $("syncBadge").hidden = true; $("syncWhen").textContent = ""; return; }
+    $("syncInfo").hidden = false; $("syncInfo").innerHTML = ""; $("syncInfo").textContent = "Watching " + scan.folder + ". Voices exported there from your other computers show up below.";
+    if (scan.error) { $("syncError").textContent = scan.error; $("syncError").hidden = false; }
+    const items = [...(scan.items || [])].sort((a, b) => ({ new: 0, newer: 1, invalid: 2, older: 3, same: 4 }[a.status] - { new: 0, newer: 1, invalid: 2, older: 3, same: 4 }[b.status]));
+    if (!items.length) { const li = document.createElement("li"); li.className = "muted small"; li.textContent = "No .pvoice files in the sync folder yet."; ul.appendChild(li); }
+    items.forEach(it => {
+      const li = document.createElement("li");
+      const nm = document.createElement("span"); nm.className = "sname"; nm.textContent = it.name || it.file;
+      const st = document.createElement("span"); st.className = "sst " + it.status; st.textContent = SST[it.status] || it.status;
+      const meta = document.createElement("span"); meta.className = "smeta";
+      meta.textContent = it.status === "invalid" ? it.error : [it.trained ? "🎓 trained" : "not trained", it.library_items ? it.library_items + " Library clip(s)" : null, fmtMB(it.bytes),
+        it.exported_from ? "from " + it.exported_from : null, it.exported_at ? new Date(it.exported_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : null].filter(Boolean).join(" · ");
+      li.append(nm, st, meta);
+      if (it.status === "new" || it.status === "newer") {
+        const b = document.createElement("button"); b.type = "button"; b.className = "btn small primary"; b.textContent = it.status === "new" ? "Import" : "Update";
+        b.onclick = async () => {
+          b.disabled = true; b.textContent = "Importing…";
+          try {
+            let j = await api("/api/sync/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: it.file, on_clash: it.status === "newer" ? "overwrite" : "ask" }) });
+            if (j.status === "clash") { const ans = await askClash(j); if (ans === "cancel") { b.disabled = false; b.textContent = "Import"; return; }
+              j = await api("/api/sync/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: it.file, on_clash: ans }) }); }
+            importDone(j, $("importMsg")); if (j.scan) renderSync(j.scan);
+          } catch (e) { $("syncError").textContent = e.message; $("syncError").hidden = false; b.disabled = false; b.textContent = "Retry"; }
+        };
+        li.appendChild(b);
+      }
+      ul.appendChild(li);
+    });
+    const n = scan.available || 0; $("syncBadge").hidden = !n; $("syncBadge").textContent = n + " available to import";
+    if (n && !$("syncPanel").dataset.autoOpened) { $("syncPanel").open = true; $("syncPanel").dataset.autoOpened = "1"; }
+    $("syncWhen").textContent = "Checked " + new Date((scan.at || Date.now() / 1000) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  async function refreshSync() { try { renderSync(await api("/api/sync/scan")); } catch (e) {} }
+  async function loadSyncSettings() {
+    try { syncCfg = await api("/api/sync"); } catch (e) { return; }
+    if (document.activeElement !== $("syncFolder")) $("syncFolder").value = syncCfg.folder || "";
+    $("syncInclModel").checked = syncCfg.include_model; $("syncInclLib").checked = syncCfg.include_library; $("syncAuto").checked = syncCfg.auto_scan;
+    $("syncExportAll").disabled = !syncCfg.folder;
+    $("syncBrowse").hidden = !(window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder);
+    clearInterval(syncTimer);
+    if (syncCfg.folder && syncCfg.auto_scan) syncTimer = setInterval(refreshSync, Math.max(1, syncCfg.scan_minutes || 5) * 60000);
+  }
+  async function syncSave(body, okMsg) {
+    $("syncMsg").className = "small"; $("syncMsg").textContent = "Saving…";
+    try { const j = await api("/api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      $("syncMsg").textContent = okMsg || (j.folder ? "✓ Sync folder set: " + j.folder : "Sync folder cleared."); $("syncMsg").className = "small un-ok"; if (j.scan) renderSync(j.scan); loadSyncSettings(); }
+    catch (e) { $("syncMsg").textContent = e.message; $("syncMsg").className = "small un-bad"; }
+  }
+  $("syncSave").onclick = () => syncSave({ folder: $("syncFolder").value });
+  $("syncClear").onclick = () => { $("syncFolder").value = ""; syncSave({ folder: "" }); };
+  $("syncInclModel").onchange = () => syncSave({ include_model: $("syncInclModel").checked }, "Saved.");
+  $("syncInclLib").onchange = () => syncSave({ include_library: $("syncInclLib").checked }, "Saved.");
+  $("syncAuto").onchange = () => syncSave({ auto_scan: $("syncAuto").checked }, "Saved.");
+  $("syncBrowse").onclick = async () => { try { const f = await window.pywebview.api.pick_folder(); if (f) { $("syncFolder").value = f; syncSave({ folder: f }); } } catch (e) {} };
+  $("syncRefresh").onclick = refreshSync; $("syncRefresh2").onclick = () => { refreshSync(); $("syncMsg").textContent = "Checked."; };
+  $("syncExportAll").onclick = async () => {
+    $("syncMsg").className = "small"; $("syncMsg").textContent = "Exporting all voices…";
+    try { const j = await api("/api/sync/export-all", { method: "POST" }); $("syncMsg").textContent = "✓ Exported " + j.exported.length + " voice(s)" + (j.errors.length ? ". Problems: " + j.errors.join("; ") : "."); $("syncMsg").className = j.errors.length ? "small un-bad" : "small un-ok"; renderSync(j.scan); }
+    catch (e) { $("syncMsg").textContent = e.message; $("syncMsg").className = "small un-bad"; }
+  };
+  loadSyncSettings().then(refreshSync);
+
+  // ------------------------------------------------------------ 1.4.3: Clean Uninstall
+  let unInfo = null, unMode = null, unArchive = null;
+  function unStep(n) { $("unStep1").hidden = n !== 1; $("unStepArchive").hidden = n !== 2; $("unStepConfirm").hidden = n !== 3; }
+  $("unOpen").onclick = async () => {
+    closeSettings(); unMode = null; unArchive = null; $("unConfirm").value = ""; $("unRun").disabled = true; $("unError").hidden = true; $("unArchiveResult").innerHTML = ""; $("unAlsoData").checked = false;
+    document.querySelectorAll("input[name=unMode]").forEach(r => r.checked = false); $("unNext").disabled = true;
+    try { unInfo = await api("/api/uninstall"); $("unFolder").value = unInfo.default_archive; } catch (e) {}
+    unStep(1); $("unDlg").showModal();
+  };
+  document.querySelectorAll("input[name=unMode]").forEach(r => r.onchange = () => { unMode = r.value; $("unNext").disabled = false; });
+  ["unCancel1", "unCancel2"].forEach(id => $(id).onclick = () => $("unDlg").close());
+  $("unBack1").onclick = () => unStep(1);
+  async function unShowConfirm() {
+    $("unError").hidden = true;
+    const body = { mode: unMode, archive_dir: unArchive ? unArchive.folder : null, remove_data: unMode === "remove_all" ? true : $("unAlsoData").checked };
+    let p; try { p = await api("/api/uninstall/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
+    catch (e) { $("unError").textContent = e.message; $("unError").hidden = false; unStep(3); return; }
+    $("unSummary").textContent = unMode === "remove_all"
+      ? "Remove everything: the program and ALL of its data (" + (unInfo ? unInfo.voices + " voice(s), " + unInfo.trained + " trained" : "your voices") + ") will be deleted. This can't be undone."
+      : "Your " + unArchive.count + " archived voice file(s) are safe in " + unArchive.folder + ". The program will be uninstalled" + (p.remove_data ? " and its data folder deleted." : "; its data folder is kept.");
+    const ul = $("unPlan"); ul.innerHTML = "";
+    p.delete.forEach(d => { const li = document.createElement("li"); li.textContent = "delete  " + d; ul.appendChild(li); });
+    p.keep.forEach(d => { const li = document.createElement("li"); li.textContent = "keep    " + d; ul.appendChild(li); });
+    (p.notes || []).forEach(d => { const li = document.createElement("li"); li.textContent = d; ul.appendChild(li); });
+    const li = document.createElement("li"); li.textContent = p.method === "uninstaller" ? "runs " + p.uninstaller : "runs a helper script after the app closes (folder install)"; ul.appendChild(li);
+    $("unAlsoDataRow").hidden = unMode !== "archive";
+    unStep(3);
+  }
+  $("unNext").onclick = () => { if (unMode === "archive") unStep(2); else unShowConfirm(); };
+  $("unAlsoData").onchange = unShowConfirm;
+  $("unArchiveGo").onclick = async () => {
+    const box = $("unArchiveResult"); box.textContent = "Exporting and checking every voice…"; $("unArchiveGo").disabled = true;
+    try {
+      const j = await api("/api/uninstall/archive", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder: $("unFolder").value, include_untrained: $("unUntrained").checked }) });
+      box.innerHTML = "";
+      const h = document.createElement("p"); h.className = "small"; h.textContent = j.count ? "Saved to " + j.folder + ":" : "No trained voices to archive (tick the box to include untrained voices)."; box.appendChild(h);
+      const ul = document.createElement("ul"); ul.className = "un-plan";
+      j.items.forEach(it => { const li = document.createElement("li"); li.className = it.verified ? "un-ok" : "un-bad"; li.textContent = (it.verified ? "✓ verified  " : "✗ " + it.error + "  ") + (it.path || it.name) + (it.bytes ? "  (" + fmtMB(it.bytes) + ")" : ""); ul.appendChild(li); });
+      box.appendChild(ul);
+      if (j.ok && j.count) { unArchive = { ...j }; const b = document.createElement("button"); b.type = "button"; b.className = "btn primary"; b.textContent = "Continue to uninstall"; b.onclick = unShowConfirm; box.appendChild(b); }
+      else if (!j.ok) { const p = document.createElement("p"); p.className = "note error"; p.textContent = "Not every voice could be archived and verified, so uninstalling is blocked. Fix the problem or pick another folder."; box.appendChild(p); }
+    } catch (e) { box.textContent = e.message; }
+    $("unArchiveGo").disabled = false;
+  };
+  $("unConfirm").oninput = () => { $("unRun").disabled = $("unConfirm").value.trim() !== "UNINSTALL"; };
+  async function unGo(dry) {
+    $("unError").hidden = true;
+    const body = { mode: unMode, confirm: $("unConfirm").value.trim(), dry_run: dry, archive_token: unArchive ? unArchive.token : null,
+                   archive_dir: unArchive ? unArchive.folder : null, remove_data: unMode === "remove_all" ? true : $("unAlsoData").checked };
+    if (dry && body.confirm !== "UNINSTALL") body.confirm = "UNINSTALL";   // a preview never deletes anything
+    try { const j = await api("/api/uninstall/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (j.dry_run) { $("unError").className = "note info"; $("unError").textContent = (j.note ? j.note + " " : "Preview only, nothing was deleted. ") + (j.launched ? "Would run " + j.launched.join(" ") + "." : "Would run the helper script.") + " Would delete: " + j.plan.delete.join(", "); $("unError").hidden = false; }
+      else { $("unError").className = "note info"; $("unError").textContent = "Uninstalling… Phantom Voices will close now."; $("unError").hidden = false; }
+    } catch (e) { $("unError").className = "note error"; $("unError").textContent = e.message; $("unError").hidden = false; }
+  }
+  $("unRun").onclick = () => unGo(false);
+  $("unDry").onclick = () => unGo(true);
+
+  // ------------------------------------------------------------ 1.4.3: page errors -> log, crash notice, Report a bug
+  (function errorsToLog() {
+    let n = 0;
+    const send = (body) => { if (++n > 20) return; try { fetch("/api/log/client", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); } catch (e) {} };
+    window.addEventListener("error", (e) => send({ kind: "error", message: String(e.message || e.error || "error"), source: e.filename || "", line: e.lineno || 0, col: e.colno || 0, stack: e.error && e.error.stack ? String(e.error.stack) : null }));
+    window.addEventListener("unhandledrejection", (e) => { const r = e.reason || {}; send({ kind: "unhandledrejection", message: String(r.message || r), stack: r.stack ? String(r.stack) : null }); });
+  })();
+  async function checkCrashes() {
+    try { const j = await api("/api/report/crashes"); if (j.crashes && j.crashes.length) { $("crashText").textContent = "(" + j.crashes[j.crashes.length - 1].summary + ")"; $("crashBanner").hidden = false; } } catch (e) {}
+  }
+  $("crashDismiss").onclick = async () => { $("crashBanner").hidden = true; try { await api("/api/report/crashes/dismiss", { method: "POST" }); } catch (e) {} };
+  $("crashReport").onclick = () => { openSettings("about"); $("rpDesc").value = $("rpDesc").value || "The app closed unexpectedly. "; $("rpDesc").focus(); };
+  $("rpGo").onclick = async () => {
+    const d = $("rpDesc").value.trim(); if (!d) { $("rpMsg").textContent = "Describe what happened first."; $("rpMsg").className = "small un-bad"; return; }
+    $("rpGo").disabled = true; $("rpMsg").className = "small"; $("rpMsg").textContent = "Building the report…";
+    try {
+      const j = await api("/api/report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ description: d, steps: $("rpSteps").value }) });
+      $("rpMsg").className = "small un-ok"; $("rpMsg").innerHTML = "";
+      $("rpMsg").append("✓ Report saved: " + j.zip + ". " + (j.opened ? "Your browser opened a prefilled GitHub issue; drag the zip into it to attach the full report. " : ""));
+      const a = document.createElement("a"); a.href = j.url; a.target = "_blank"; a.rel = "noopener"; a.textContent = j.opened ? "Open the issue page again" : "Open the GitHub issue page"; $("rpMsg").appendChild(a);
+      $("crashBanner").hidden = true;
+    } catch (e) { $("rpMsg").className = "small un-bad"; $("rpMsg").textContent = e.message; }
+    $("rpGo").disabled = false;
+  };
+  $("rpLogs").onclick = async () => { try { const j = await api("/api/logs/reveal", { method: "POST" }); $("rpMsg").className = "small"; $("rpMsg").textContent = "Logs: " + j.path; } catch (e) { $("rpMsg").textContent = e.message; } };
+  checkCrashes();
 
   // keep the cards' training chips fresh while a job runs
   setInterval(() => { if (voices.some(v => v.training && ["preparing", "starting", "running"].includes(v.training.status))) refreshCatalog(); }, 5000);

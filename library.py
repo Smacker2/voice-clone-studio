@@ -205,6 +205,53 @@ class Library:
             self._save()
             return it, True
 
+    def import_items(self, voice: str, voice_name: str, records: list, src_dir: Path) -> tuple[dict, int]:
+        """1.4.3 Import voice: file a bundle's Library records (and their WAVs from src_dir) under a voice.
+        Keeps each item's id unless it is already taken here. Returns ({old id: new id}, count)."""
+        id_map: dict = {}
+        n = 0
+        src_dir = Path(src_dir)
+        with self._lock:
+            slug = self.voice_slug(voice, voice_name)
+            d = self.root / slug
+            d.mkdir(parents=True, exist_ok=True)
+            taken = {it.get("id") for it in self._load()["items"]}
+            for r in records or []:
+                if not isinstance(r, dict):
+                    continue
+                old = str(r.get("id") or "")
+                fname = str(r.get("file") or "")
+                if not ID_RE.match(old) or fname != f"{old}.wav":
+                    continue
+                src = src_dir / fname
+                if not src.is_file():
+                    continue
+                iid = old if old not in taken else self._new_id()
+                dest = d / f"{iid}.wav"
+                shutil.move(str(src), str(dest))
+                role = r.get("role") if r.get("role") in ("source", "clip") else "clip"
+                it = {"id": iid, "voice": voice, "role": role, "kind": str(r.get("kind") or role)[:40], "file": f"{slug}/{iid}.wav",
+                      "external": False, "original": str(r.get("original") or "")[:200], "url": r.get("url") if isinstance(r.get("url"), str) else None,
+                      "duration": round(float(r.get("duration") or 0) or _duration(dest), 2),
+                      "added": str(r.get("added") or datetime.now(timezone.utc).isoformat(timespec="seconds"))[:40],
+                      "size": dest.stat().st_size, "window": r.get("window") if isinstance(r.get("window"), dict) else None,
+                      "name": str(r.get("name") or role)[:100], "note": str(r.get("note") or "")[:1000],
+                      "train": bool(r.get("train", True)), "sha1": r.get("sha1") if isinstance(r.get("sha1"), str) else None}
+                for k in ("offset",):
+                    if k in r:
+                        it[k] = r[k]
+                self._load()["items"].append(it)
+                taken.add(iid)
+                id_map[old] = iid
+                n += 1
+            self._save()
+        return id_map, n
+
+    def reload(self) -> None:
+        """Forget the cached index (re-read from disk on next use)."""
+        with self._lock:
+            self._db = None
+
     def add_external_sample(self, voice: str, voice_name: str, ref: Path, meta: dict | None = None) -> dict:
         """File an existing voice's own sample (ref.wav) as its own item, without copying it."""
         ref = Path(ref)

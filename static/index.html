@@ -8,6 +8,7 @@
 <link rel="icon" type="image/x-icon" href="favicon.ico">
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem("pvTheme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 </head>
 <body>
 <div class="bg"></div>
@@ -15,6 +16,10 @@
   <div class="tb-drag pywebview-drag-region" id="tbDrag" title="Double-click to maximize">
     <img class="tb-icon" src="icon.png" width="18" height="18" alt="">
     <span class="tb-name">Phantom Voices</span><span class="tb-ver" id="tbVer"></span>
+  </div>
+  <div class="tb-tools">
+    <button type="button" class="tb-fx" id="tbFx" title="Live voice effect. Click or press the hotkey to switch."><i class="fxdot"></i><span id="tbFxText">FX ON</span><kbd id="tbFxKey"></kbd></button>
+    <button type="button" class="tb-set" id="tbSettings" aria-haspopup="true" aria-expanded="false" title="Settings"><svg viewBox="0 0 16 16" width="14" height="14"><path fill="currentColor" d="M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Zm6.4 3.6-.1-1.6 1.4-1.1-1.5-2.6-1.7.6a5.6 5.6 0 0 0-1.4-.8L10.8 1.5H7.8l-.3 1.8c-.5.2-1 .5-1.4.8l-1.7-.6-1.5 2.6 1.4 1.1a5.2 5.2 0 0 0 0 1.6l-1.4 1.1 1.5 2.6 1.7-.6c.4.3.9.6 1.4.8l.3 1.8h3l.3-1.8c.5-.2 1-.5 1.4-.8l1.7.6 1.5-2.6Z"/></svg><span>Settings</span><span class="caret">▾</span></button>
   </div>
   <div class="tb-btns">
     <button type="button" class="tb-btn" id="tbMin" aria-label="Minimize" title="Minimize"><svg viewBox="0 0 10 10" width="10" height="10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2" fill="none"/></svg></button>
@@ -27,6 +32,151 @@
   <i class="edge e-nw" data-edge="nw"></i><i class="edge e-ne" data-edge="ne"></i><i class="edge e-sw" data-edge="sw"></i><i class="edge e-se" data-edge="se"></i>
 </div>
 <div class="frame-border" id="frameBorder" hidden></div>
+<div class="settings-scrim" id="settingsScrim" hidden></div>
+<div class="settings-menu" id="settingsMenu" role="dialog" aria-label="Settings" hidden>
+  <div class="sm-head"><b>Settings</b><span class="muted small" id="smVer"></span><button type="button" class="btn small ghost" id="smClose" aria-label="Close settings">✕</button></div>
+  <div class="sm-body">
+    <nav class="sm-nav" id="smNav">
+      <button type="button" data-sec="appearance" class="on">🎨 Appearance</button>
+      <button type="button" data-sec="live">🎛 Live &amp; hotkey</button>
+      <button type="button" data-sec="performance">⚡ Performance</button>
+      <button type="button" data-sec="training">🎓 Training</button>
+      <button type="button" data-sec="sync">☁ Voices &amp; sync</button>
+      <button type="button" data-sec="updates">⟳ Updates</button>
+      <button type="button" data-sec="about">❓ Help &amp; About</button>
+    </nav>
+    <div class="sm-content">
+      <section class="sm-sec" data-sec="appearance">
+        <h3>Appearance</h3>
+        <p class="muted small">Pick a theme. The title bar, borders, buttons, cards and (on Windows 11) the standard window frame follow it.</p>
+        <div class="theme-grid" id="themeGrid"></div>
+        <div class="vc-row"><button type="button" class="btn small" id="themeNext">Next theme ↻</button><button type="button" class="btn small" id="themeRandom">🎲 Randomize</button><span class="muted small" id="themeNote"></span></div>
+        <div class="device-box" id="windowBox">
+          <label class="ex-opt"><input type="checkbox" id="winFrameToggle" checked> Custom window frame</label>
+          <p class="muted small" id="winFrameNote">A themed title bar and border. Turn it off to use the standard Windows frame. Takes effect the next time you start the app (desktop app on Windows only).</p>
+        </div>
+      </section>
+      <section class="sm-sec" data-sec="live" hidden>
+        <h3>Live voice effect &amp; hotkey</h3>
+        <div class="vc-row"><b>Effect</b><button type="button" class="fx-switch" id="smFxSwitch" role="switch" aria-checked="true"><i></i><span id="smFxLabel">ON · converting your voice</span></button></div>
+        <p class="muted small">OFF (bypass) passes your clean microphone straight through to your headphones and the virtual mic, so Discord hears your real voice. Live must be running.</p>
+        <div class="vc-row"><b>Hotkey</b>
+          <button type="button" class="hk-field" id="hkField" title="Click, then press the keys you want">Ctrl+Alt+V</button>
+          <button type="button" class="btn small" id="hkClear">Clear</button>
+          <button type="button" class="btn small ghost" id="hkDefault">Reset to Ctrl+Alt+V</button>
+        </div>
+        <p class="small" id="hkStatus"></p>
+        <label class="ex-opt"><input type="checkbox" id="hkEnabled" checked> Global hotkey (works while the app is minimized or in the background)</label>
+        <label class="ex-opt"><input type="checkbox" id="hkBeep" checked> Short beep when the effect switches</label>
+      </section>
+      <section class="sm-sec" data-sec="performance" hidden>
+        <h3>Performance</h3>
+        <p class="note info" id="amdNote2" hidden></p>
+        <div class="vc-row"><b>Voice engine</b>
+          <select id="engineSelect" aria-label="Voice engine for the live changer and test clips">
+            <option value="auto">Auto</option>
+            <option value="seedvc">Seed-VC (NVIDIA GPU)</option>
+            <option value="freevc">FreeVC</option>
+          </select>
+          <span class="muted small">Used by Live and test clips. Auto picks Seed-VC on an NVIDIA graphics card.</span>
+        </div>
+        <div class="device-box" id="deviceBox">
+          <div class="vc-row">
+            <b>Processing device</b>
+            <select id="deviceSel" aria-label="Processing device"><option value="auto">Auto (best)</option></select>
+            <span class="muted small" id="deviceNote"></span>
+          </div>
+          <div class="vc-row">
+            <b>GPU preset</b>
+            <select id="tierSel" aria-label="GPU preset"><option value="auto">Auto</option></select>
+            <button type="button" class="btn small" id="tierApply">Apply recommended live settings</button>
+          </div>
+          <p class="muted small" id="tierNote"></p>
+        </div>
+        <div class="vc-row device-box">
+          <b>Voice reference</b>
+          <select id="liveRefSel" aria-label="How much of the voice sample Live compares against">
+            <option value="full">Full (15 s)</option>
+            <option value="medium">Medium (10 s)</option>
+            <option value="short">Short (6 s, fastest)</option>
+          </select>
+          <span class="muted small">Live only. The engine compares every phrase with this much of the voice sample: shorter is faster, but can match the voice a little less.</span>
+        </div>
+        <div class="device-box memory-box" id="memoryBox">
+          <div class="vc-row">
+            <b>Memory</b>
+            <span class="muted" id="memTotal">checking…</span>
+            <button type="button" class="btn small" id="memFree" title="Unloads the voice models that are not in use right now. They load again the next time you use them.">Free memory now</button>
+          </div>
+          <ul class="mem-parts" id="memParts"></ul>
+          <p class="muted small" id="memGpu"></p>
+          <div class="vc-row">
+            <label class="ex-opt"><input type="checkbox" id="memIdleToggle" checked> Free memory when idle</label>
+            <select id="memIdleMin" aria-label="Free memory after this much idle time"></select>
+            <span class="muted small">Unloads unused voice models (and the Seed-VC worker's GPU memory) after this long. Never while Live is running or a voice is training. The next use loads them again, which takes longer the first time.</span>
+          </div>
+          <p class="muted small" id="memNote"></p>
+        </div>
+        <p class="muted small">Live quality (Fast / Balanced / Best) and pitch matching stay in the Live panel so you can change them while talking.</p>
+      </section>
+      <section class="sm-sec" data-sec="training" hidden>
+        <h3>Training</h3>
+        <div class="q-settings">
+          <label class="ex-opt"><input type="checkbox" id="qAutoRun" checked> Auto-run queue after restart</label>
+          <label class="ex-opt"><input type="checkbox" id="qPauseLive" checked> Pause queue while Live is open <span class="muted small">(a running job is never stopped; the next one waits)</span></label>
+        </div>
+        <p class="muted small">Pick Quick (300 steps), Standard (600) or Thorough (1000) in each voice's <b>Train this voice</b> dialog, and line voices up with <b>Add to queue</b>. One voice trains at a time.</p>
+      </section>
+      <section class="sm-sec" data-sec="sync" hidden>
+        <h3>Voices &amp; sync</h3>
+        <p class="muted small">Move voices between computers as one <code>.pvoice</code> file (trained model, sample, Library clips and settings). Optionally pick a folder that OneDrive, Dropbox, iCloud Drive or Syncthing already syncs: exports land there and other computers show them as <b>Available to import</b>. The sync folder is only a drop box; the app never runs from it.</p>
+        <label class="lbl" for="syncFolder">Sync folder</label>
+        <div class="vc-row"><input type="text" id="syncFolder" class="ex-folder" spellcheck="false" placeholder="e.g. C:\Users\you\OneDrive\Phantom Voices">
+          <button type="button" class="btn small" id="syncBrowse" hidden>Browse…</button>
+          <button type="button" class="btn small primary" id="syncSave">Save</button>
+          <button type="button" class="btn small ghost" id="syncClear">Clear</button></div>
+        <p class="small" id="syncMsg"></p>
+        <label class="ex-opt"><input type="checkbox" id="syncInclModel" checked> Include trained models in exports</label>
+        <label class="ex-opt"><input type="checkbox" id="syncInclLib" checked> Include Library clips in exports</label>
+        <label class="ex-opt"><input type="checkbox" id="syncAuto" checked> Check the sync folder automatically (on start and every few minutes)</label>
+        <div class="vc-row"><button type="button" class="btn small" id="syncExportAll">Export all voices to sync folder</button>
+          <button type="button" class="btn small" id="smImport">Import voice file…</button>
+          <button type="button" class="btn small ghost" id="syncRefresh2">Check sync folder now</button></div>
+      </section>
+      <section class="sm-sec" data-sec="updates" hidden>
+        <h3>Updates</h3>
+        <div class="vc-row"><b id="versionLabel">Version …</b>
+          <button type="button" class="btn small" id="checkUpdateBtn">Check for updates</button>
+        </div>
+        <label class="ex-opt"><input type="checkbox" id="autoUpdateToggle" checked> Auto-install updates</label>
+        <p class="muted small">Updates come from the official GitHub repository. Your voices, Library, models and settings are never touched by an update; replaced program files are backed up first.</p>
+      </section>
+      <section class="sm-sec" data-sec="about" hidden>
+        <h3>Help &amp; About</h3>
+        <div class="report-box" id="reportBox">
+          <b>Report a bug</b>
+          <p class="muted small">Builds a small report (what you write, recent log lines, crash details, versions, GPU and settings; never your voices, audio, Library or models; your user name and folders are blanked out) and opens a prefilled GitHub issue in your browser.</p>
+          <label class="lbl" for="rpDesc">What happened?</label>
+          <textarea id="rpDesc" rows="3" maxlength="5000" placeholder="e.g. Live stopped converting after I switched voices"></textarea>
+          <label class="lbl" for="rpSteps">Steps to reproduce (optional)</label>
+          <textarea id="rpSteps" rows="2" maxlength="5000" placeholder="1. Start live  2. …"></textarea>
+          <div class="vc-row"><button type="button" class="btn small primary" id="rpGo">Create report &amp; open GitHub</button>
+            <button type="button" class="btn small" id="rpLogs">Open logs folder</button></div>
+          <p class="small" id="rpMsg"></p>
+        </div>
+        <p class="small" style="margin-top:14px"><b>About Phantom Voices</b></p>
+        <p class="small" id="aboutVer"></p>
+        <p class="muted small" id="aboutData"></p>
+        <p class="muted small">Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0). Everything runs on this computer.</p>
+        <div class="danger-zone">
+          <b>Clean uninstall</b>
+          <p class="muted small">Remove the program, either with everything it stored or after archiving your trained voices to a folder you pick.</p>
+          <button type="button" class="btn small danger" id="unOpen">Clean Uninstall…</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
 <main class="wrap">
   <header class="top">
     <div class="brand">
@@ -40,6 +190,8 @@
       <span class="pill" id="modelPill"><i class="dot"></i><span id="modelPillText">Starting…</span></span>
       <span class="pill neutral" id="devicePill" hidden></span>
       <span class="pill neutral" id="samplePill"><i class="dot"></i><span id="samplePillText">No sample</span></span>
+      <button type="button" class="pill fxpill" id="hdrFx" title="Live voice effect. Click or press the hotkey to switch."><i class="fxdot"></i><span id="hdrFxText">FX ON</span><kbd id="hdrFxKey"></kbd></button>
+      <button type="button" class="btn small" id="hdrSettings" aria-haspopup="true">⚙ Settings</button>
     </div>
   </header>
 
@@ -55,6 +207,11 @@
       <button type="button" class="btn" id="updateLaterBtn">Later</button>
       <button type="button" class="btn" id="updateDismissBtn" hidden>Dismiss</button>
     </div>
+  </div>
+
+  <div class="banner warn" id="crashBanner" hidden>
+    <span><b>Phantom Voices closed unexpectedly</b> <span class="muted small" id="crashText"></span> Send a report?</span>
+    <span class="update-actions"><button type="button" class="btn small primary" id="crashReport">Report…</button><button type="button" class="btn small" id="crashDismiss">Dismiss</button></span>
   </div>
 
   <nav class="modes" role="tablist" aria-label="Mode">
@@ -141,6 +298,21 @@
     </div>
     <div class="voices" id="voices"></div>
     <p class="muted" id="voicesEmpty">No saved voices yet — add a sample above and it will appear here as “Voice 1”.</p>
+    <div class="vc-row port-row">
+      <button type="button" class="btn small" id="importBtn">⬆ Import voice…</button>
+      <input type="file" id="importFile" accept=".pvoice" hidden>
+      <span class="muted small" id="importMsg">Bring in a <code>.pvoice</code> file exported on another computer.</span>
+    </div>
+
+    <details class="subpanel" id="syncPanel">
+      <summary>☁ Sync folder <span class="qchip" id="syncBadge" hidden></span></summary>
+      <div class="sub-body">
+        <p class="muted small" id="syncInfo">No sync folder yet. Pick one in <a href="#" data-open-settings="sync">Settings → Voices &amp; sync</a>.</p>
+        <ul class="synclist" id="syncList"></ul>
+        <div class="vc-row"><button type="button" class="btn small" id="syncRefresh">Refresh</button><span class="muted small" id="syncWhen"></span></div>
+        <p class="note error" id="syncError" hidden></p>
+      </div>
+    </details>
 
     <details class="subpanel" id="queuePanel">
       <summary>🎓 Training queue <span class="qchip" id="queueBadge" hidden></span></summary>
@@ -155,10 +327,7 @@
           <button type="button" class="btn small" id="qPause">Pause queue</button>
           <button type="button" class="btn small ghost" id="qClear">Clear finished</button>
         </div>
-        <div class="q-settings">
-          <label class="ex-opt"><input type="checkbox" id="qAutoRun" checked> Auto-run queue after restart</label>
-          <label class="ex-opt"><input type="checkbox" id="qPauseLive" checked> Pause queue while Live is open <span class="muted small">(a running job is never stopped; the next one waits)</span></label>
-        </div>
+        <p class="muted small">Queue options are in <a href="#" data-open-settings="training">Settings → Training</a>.</p>
         <p class="note error" id="qError" hidden></p>
       </div>
     </details>
@@ -226,6 +395,11 @@
       <div class="live-top">
         <button class="btn primary big" id="liveBtn"><span id="liveBtnLabel">▶ Start live</span></button>
       </div>
+      <div class="note info" id="amdNote" hidden></div>
+      <div class="fx-row" id="fxRow">
+        <button type="button" class="fx-switch big" id="fxSwitch" role="switch" aria-checked="true"><i></i><span id="fxLabel">Effect ON · converting your voice</span></button>
+        <span class="muted small">Hotkey <kbd id="fxKey">Ctrl+Alt+V</kbd> <span id="fxKeyNote"></span> · <a href="#" data-open-settings="live">change</a></span>
+      </div>
       <div class="meter-row">
         <span class="muted">Mic level</span>
         <div class="levelbar"><div id="liveLevel"></div></div>
@@ -278,15 +452,6 @@
           <div><span class="muted">Applied shift</span><b id="pitchApplied">—</b></div>
         </div>
         <p class="muted small" id="pitchNote"></p>
-        <div class="vc-row">
-          <b>Voice reference</b>
-          <select id="liveRefSel" aria-label="How much of the voice sample Live compares against">
-            <option value="full">Full (15 s)</option>
-            <option value="medium">Medium (10 s)</option>
-            <option value="short">Short (6 s, fastest)</option>
-          </select>
-          <span class="muted small">Live only. The engine compares every phrase with this much of the voice sample: shorter is faster, but can match the voice a little less.</span>
-        </div>
         <p class="muted small" id="latStages"></p>
         <div class="note warn" id="vramNote" hidden></div>
       </div>
@@ -296,38 +461,6 @@
           <span class="muted" id="engineReason"></span>
         </div>
         <div class="note info" id="engineNotice" hidden></div>
-        <div class="device-box" id="deviceBox">
-          <div class="vc-row">
-            <b>Processing device</b>
-            <select id="deviceSel" aria-label="Processing device"><option value="auto">Auto (best)</option></select>
-            <span class="muted small" id="deviceNote"></span>
-          </div>
-          <div class="vc-row">
-            <b>GPU preset</b>
-            <select id="tierSel" aria-label="GPU preset"><option value="auto">Auto</option></select>
-            <button type="button" class="btn small" id="tierApply">Apply recommended live settings</button>
-          </div>
-          <p class="muted small" id="tierNote"></p>
-        </div>
-        <div class="device-box" id="windowBox">
-          <label class="ex-opt"><input type="checkbox" id="winFrameToggle" checked> Custom window frame</label>
-          <p class="muted small" id="winFrameNote">A themed title bar and border. Turn it off to use the standard Windows frame. Takes effect the next time you start the app (desktop app on Windows only).</p>
-        </div>
-        <div class="device-box memory-box" id="memoryBox">
-          <div class="vc-row">
-            <b>Memory</b>
-            <span class="muted" id="memTotal">checking…</span>
-            <button type="button" class="btn small" id="memFree" title="Unloads the voice models that are not in use right now. They load again the next time you use them.">Free memory now</button>
-          </div>
-          <ul class="mem-parts" id="memParts"></ul>
-          <p class="muted small" id="memGpu"></p>
-          <div class="vc-row">
-            <label class="ex-opt"><input type="checkbox" id="memIdleToggle" checked> Free memory when idle</label>
-            <select id="memIdleMin" aria-label="Free memory after this much idle time"></select>
-            <span class="muted small">Unloads unused voice models (and the Seed-VC worker's GPU memory) after this long. Never while Live is running or a voice is training. The next use loads them again, which takes longer the first time.</span>
-          </div>
-          <p class="muted small" id="memNote"></p>
-        </div>
         <div class="engine-install" id="engineInstall" hidden>
           <div class="muted" id="engineStep"></div>
           <div class="eprog"><div class="ebar" id="engineBar"></div></div>
@@ -504,19 +637,63 @@
     </div>
   </dialog>
 
-  <footer class="foot">
-    <div class="update-bar">
-      <span id="versionLabel">Version …</span>
-      <button type="button" class="btn small" id="checkUpdateBtn">Check for updates</button>
-      <label class="auto-upd"><input type="checkbox" id="autoUpdateToggle" checked> Auto-install updates</label>
-      <label class="engine-sel">Voice engine
-        <select id="engineSelect" aria-label="Voice engine for the live changer and test clips">
-          <option value="auto">Auto</option>
-          <option value="seedvc">Seed-VC (NVIDIA GPU)</option>
-          <option value="freevc">FreeVC</option>
-        </select>
-      </label>
+  <dialog id="bundleDlg">
+    <h3>Export voice: <span id="bxName"></span></h3>
+    <p class="muted small">One <code>.pvoice</code> file with everything this voice needs. Import it in Phantom Voices on another computer (same or newer version).</p>
+    <ul class="bx-list" id="bxContents"></ul>
+    <label class="ex-opt"><input type="checkbox" id="bxModel" checked> Include the trained model <span class="muted small" id="bxModelNote"></span></label>
+    <label class="ex-opt"><input type="checkbox" id="bxLib" checked> Include Library clips <span class="muted small" id="bxLibNote"></span></label>
+    <label class="lbl" for="bxFolder">Save to folder</label>
+    <input type="text" id="bxFolder" class="ex-folder" spellcheck="false">
+    <p class="small" id="bxResult"></p>
+    <div class="note error" id="bxError" hidden></div>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost small" id="bxChatterbox" title="The older export: a clean reference for Chatterbox and other cloning tools">Chatterbox / other tools…</button>
+      <a class="btn" id="bxDownload" hidden download>Download</a>
+      <button type="button" class="btn" id="bxReveal" hidden>Show in folder</button>
+      <button type="button" class="btn" id="bxSync">Export to sync folder</button>
+      <button type="button" class="btn primary" id="bxGo">Export</button>
+      <button type="button" class="btn" id="bxClose">Close</button>
     </div>
+  </dialog>
+
+  <dialog id="clashDlg">
+    <h3 id="clashTitle">This voice is already here</h3>
+    <p id="clashText"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn" id="clashCancel">Cancel</button>
+      <button type="button" class="btn" id="clashRename">Keep both</button>
+      <button type="button" class="btn primary" id="clashReplace">Replace existing</button>
+    </div>
+  </dialog>
+
+  <dialog id="unDlg" class="un-dlg">
+    <h3>Clean Uninstall</h3>
+    <div id="unStep1">
+      <p class="muted small">Choose what should happen. Nothing runs until you confirm on the next step.</p>
+      <label class="un-choice"><input type="radio" name="unMode" value="remove_all"><span><b>Remove everything</b><br><span class="muted small">Uninstall the program and delete all of its data: voices, trained models, Library, downloaded models, the Seed-VC environment, caches, update backups and settings. This can't be undone.</span></span></label>
+      <label class="un-choice"><input type="radio" name="unMode" value="archive"><span><b>Archive my voices, then uninstall</b><br><span class="muted small">Export every trained voice (model + settings + sample) as <code>.pvoice</code> files to a folder you pick, check every file, show you where they are, then uninstall the program.</span></span></label>
+      <div class="dlg-actions"><button type="button" class="btn" id="unCancel1">Cancel</button><button type="button" class="btn primary" id="unNext" disabled>Next</button></div>
+    </div>
+    <div id="unStepArchive" hidden>
+      <label class="lbl" for="unFolder">Archive folder</label>
+      <input type="text" id="unFolder" class="ex-folder" spellcheck="false">
+      <label class="ex-opt"><input type="checkbox" id="unUntrained"> Also archive voices that aren't trained</label>
+      <div class="dlg-actions"><button type="button" class="btn" id="unBack1">Back</button><button type="button" class="btn primary" id="unArchiveGo">Archive and verify</button></div>
+      <div id="unArchiveResult"></div>
+    </div>
+    <div id="unStepConfirm" hidden>
+      <div class="note warn" id="unSummary"></div>
+      <details class="small"><summary>Exactly what will be removed</summary><ul class="un-plan" id="unPlan"></ul></details>
+      <label class="ex-opt" id="unAlsoDataRow" hidden><input type="checkbox" id="unAlsoData"> Also delete the app's data folder (your archive is verified)</label>
+      <label class="lbl" for="unConfirm">Type <b>UNINSTALL</b> to confirm</label>
+      <input type="text" id="unConfirm" class="ex-folder" spellcheck="false" autocomplete="off">
+      <div class="note error" id="unError" hidden></div>
+      <div class="dlg-actions"><button type="button" class="btn" id="unCancel2">Cancel</button><button type="button" class="btn ghost" id="unDry">Preview (dry run)</button><button type="button" class="btn danger solid" id="unRun" disabled>Uninstall now</button></div>
+    </div>
+  </dialog>
+
+  <footer class="foot">
     <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0, downloaded on first use). Only clone voices you have permission to use.</p>
   </footer>
 </main>

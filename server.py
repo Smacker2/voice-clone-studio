@@ -38,6 +38,11 @@ import library as library_mod
 import train_queue
 import windowframe
 import updater
+import portability
+import hotkey as hotkey_mod
+import uninstall as uninstall_mod
+import amd_gpu
+import bugreport
 
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_ROOT = Path(__file__).resolve().parent  # source tree (updates apply here, not in _MEIPASS)
@@ -116,6 +121,11 @@ XTTS = model_host.ModelProc("xtts", script=APP_ROOT / "tts_worker.py", log_path=
 VC = model_host.ModelProc("vc", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
 atexit.register(XTTS.stop)
 atexit.register(VC.stop)
+# 1.4.3: the live effect switch (ON = converted voice, OFF = clean mic passed through) and its global hotkey
+LIVEFX = hotkey_mod.LiveFx(beeper=hotkey_mod.default_beeper)
+HOTKEY = hotkey_mod.HotkeyManager(DATA, LIVEFX)
+atexit.register(HOTKEY.stop)
+SYNC = portability.SyncScanner()
 
 _LAZY_XTTS_MSG = "Loads the first time you generate speech (frees its memory again when idle)"
 _LAZY_VC_MSG = "Not loaded yet (loads the first time you use Live)"
@@ -351,6 +361,7 @@ def status():
         "max_text_chars": MAX_TEXT_CHARS, "active_voice": get_active(), "frozen": FROZEN,
         "version": updater.read_version(_version_root()), "app_name": "Phantom Voices",
         "engine": _engine_summary(),
+        "fx": LIVEFX.public(), "hotkey": {"binding": HOTKEY.settings()["binding"], "registered": HOTKEY.state["registered"]},
     }
 
 
@@ -1198,6 +1209,7 @@ async def ws_live(ws: WebSocket):
     ratios: list[float] = []
     last_suggest = [0.0]
     live_counted = False
+    was_bypass = [False]
 
     async def worker():
         nonlocal seq
@@ -1214,6 +1226,9 @@ async def ws_live(ws: WebSocket):
                 await ws.send_json({"type": "error", "message": f"Conversion failed: {type(e).__name__}: {e}"})
                 continue
             conv_ms = (time.time() - t_conv) * 1000
+            if LIVEFX.bypass:     # 1.4.3: the effect was switched off while this phrase converted: drop it
+                await ws.send_json({"type": "bypassed", "seq": seq})
+                continue
             delivered = router.play(pcm, sr, chunk_id=seq)
             latency_ms = (time.time() - t_end) * 1000 + SILENCE_END_MS * 0  # time since the last voiced audio arrived
             await ws.send_json({"type": "phrase", "seq": seq, "convert_ms": round(conv_ms), "latency_ms": round(latency_ms),
@@ -1289,7 +1304,21 @@ async def ws_live(ws: WebSocket):
                     except HTTPException as e:
                         await ws.send_json({"type": "error", "message": e.detail})
             elif msg.get("bytes") is not None and task is not None:
-                x = np.frombuffer(msg["bytes"], dtype="<i2").astype(np.float32) / 32768.0
+                raw16 = np.frombuffer(msg["bytes"], dtype="<i2")
+                x = raw16.astype(np.float32) / 32768.0
+                if LIVEFX.bypass:
+                    # 1.4.3 bypass: the clean mic goes straight to the monitor and the virtual mic
+                    if not was_bypass[0]:
+                        was_bypass[0] = True
+                        seg = PhraseSegmenter()       # a half-spoken phrase is dropped, not converted later
+                        await ws.send_json({"type": "fx", **LIVEFX.public()})
+                    router.play(raw16.copy(), LIVE_IN_SR, chunk_id="bypass")
+                    lvl = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+                    await ws.send_json({"type": "level", "level": round(min(1.0, lvl * 6), 3), "speaking": False, "bypass": True})
+                    continue
+                if was_bypass[0]:
+                    was_bypass[0] = False
+                    await ws.send_json({"type": "fx", **LIVEFX.public()})
                 phrases, level = seg.feed(x)
                 await ws.send_json({"type": "level", "level": round(level, 3), "speaking": seg.in_speech})
                 for p in phrases:
@@ -1467,7 +1496,13 @@ def devices_get():
         g = ENGINES.gpu()
     except Exception as e:  # noqa: BLE001
         g = {"present": False, "gpus": [], "error": str(e)}
-    return {"devices": seedvc_engine.device_choices(g), "selected": ENGINES.settings.get().get("device", "auto"),
+    amd = amd_gpu.cached() if amd_gpu._cache is not None else None
+    if amd is None:   # 1.4.3: AMD detection runs once in the background (PowerShell can take a few seconds)
+        threading.Thread(target=amd_gpu.cached, daemon=True, name="pv-amd-detect").start()
+    devs = seedvc_engine.device_choices(g)
+    devs = devs[:-1] + amd_gpu.device_entries(amd) + devs[-1:]
+    return {"devices": devs, "amd": amd, "amd_notice": amd_gpu.notice(amd, bool(g.get("present"))),
+            "selected": ENGINES.settings.get().get("device", "auto"),
             "pick": ENGINES._pub_pick(), "tier": ENGINES.tier(),
             "tiers": {k: dict(seedvc_engine.TIERS[k]) for k in seedvc_engine.TIER_ORDER},
             "detect_error": g.get("error"), "worker": ENGINES.worker.public()}
@@ -2031,6 +2066,565 @@ def _engine_bg_detect():
         ENGINES.gpu()
     except Exception:  # noqa: BLE001
         pass
+    try:
+        amd_gpu.cached()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ------------------------------------------------------------------ 1.4.3: portable voices (.pvoice) and the sync folder
+BUNDLES: dict[str, Path] = {}          # .pvoice files made this session (the only ones the download endpoint serves)
+IMPORTS: dict[str, dict] = {}          # uploaded bundles waiting for a clash answer: token -> {"path", "at"}
+_import_lock = threading.Lock()
+
+
+def _voices_for_portability() -> list[dict]:
+    out = []
+    for m in list_voices():
+        try:
+            info = TRAINER.model_info(m["id"])
+        except Exception:  # noqa: BLE001
+            info = None
+        out.append({**m, "trained": bool(info)})
+    return out
+
+
+def _app_version() -> str:
+    return updater.read_version(_version_root())
+
+
+def _export_bundle(vid: str, folder: Path, include_model: bool = True, include_library: bool = True) -> dict:
+    meta = _read_meta(vid) or {"id": vid, "name": vid}
+    out = Path(folder) / portability.bundle_filename(meta.get("name") or vid, vid)
+    res = portability.export_voice(DATA, vid, out, _app_version(), library=LIB, include_model=include_model,
+                                   include_library=include_library)
+    BUNDLES[res["name"]] = Path(res["path"])
+    return res
+
+
+def _set_aside_voice(vid: str) -> None:
+    """Before an import replaces a voice, keep a complete copy of the old one in data/import-backups/."""
+    with _cat_lock:
+        if _read_meta(vid) is None:
+            return
+        bdir = DATA / "import-backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        meta = _read_meta(vid) or {}
+        out = bdir / f"{portability.safe_name(meta.get('name') or vid)}-{vid[:6]}-{datetime.now().strftime('%Y%m%d-%H%M%S')}{portability.EXT}"
+        portability.export_voice(DATA, vid, out, _app_version(), library=LIB)
+        voices_delete(vid, delete_library=True)
+
+
+class BundleExportReq(BaseModel):
+    target: str = "folder"            # "folder" | "sync"
+    folder: str | None = None
+    include_model: bool = True
+    include_library: bool = True
+
+
+@app.post("/api/voices/{vid}/bundle")
+def voice_bundle_export(vid: str, req: BundleExportReq):
+    """Export voice: one .pvoice file with the trained model, sample, Library clips and settings."""
+    voice_ref(vid)
+    if req.target == "sync":
+        s = portability.load_sync(DATA)
+        if not s["folder"]:
+            raise HTTPException(400, "Choose a sync folder in Settings first (Voices & sync).")
+        try:
+            folder = portability.check_sync_folder(s["folder"], DATA)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    else:
+        folder = Path(req.folder).expanduser() if req.folder and req.folder.strip() else default_export_folder()
+        if not folder.is_absolute() or not folder.is_dir():
+            raise HTTPException(400, "That folder doesn't exist. Choose an existing folder (for example your Downloads folder).")
+    try:
+        res = _export_bundle(vid, folder, req.include_model, req.include_library)
+    except portability.BundleError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise HTTPException(500, f"Could not write the voice file: {e}")
+    return {**res, "folder": str(folder), "url": f"/api/bundles/{res['name']}", "target": req.target}
+
+
+@app.get("/api/bundles/{name}")
+def bundle_download(name: str):
+    p = BUNDLES.get(name)
+    if not p or not p.is_file():
+        raise HTTPException(404, "Voice file not found. Export the voice again.")
+    return FileResponse(p, media_type="application/octet-stream", filename=name)
+
+
+@app.post("/api/bundles/{name}/reveal")
+def bundle_reveal(name: str, request: Request):
+    p = BUNDLES.get(name)
+    if not p or not p.is_file():
+        raise HTTPException(404, "Voice file not found.")
+    EXPORTS[name] = p
+    return export_reveal(name, request)
+
+
+def _do_import(path: Path, on_clash: str, new_name: str | None = None) -> dict:
+    with _import_lock, _cat_lock:
+        try:
+            man = portability.validate(path)
+            res = portability.import_voice(path, DATA, library=LIB, existing=list_voices(), on_clash=on_clash,
+                                           new_name=new_name, remove_voice=_set_aside_voice, validated=man)
+        except portability.BundleError as e:
+            raise HTTPException(400, str(e))
+        if res["status"] == "imported":
+            LIB.reload()
+            set_active(res["voice"]["id"])
+            res["voice"] = _public(res["voice"])
+        return res
+
+
+def _cleanup_imports(max_age: float = 3600) -> None:
+    now = time.time()
+    for tok, rec in list(IMPORTS.items()):
+        if now - rec["at"] > max_age:
+            IMPORTS.pop(tok, None)
+            try:
+                Path(rec["path"]).unlink()
+            except OSError:
+                pass
+
+
+@app.post("/api/bundles/import")
+async def bundle_import_upload(file: UploadFile = File(...), on_clash: str = Form("ask")):
+    """Import voice from an uploaded .pvoice file. A name/voice clash returns status 'clash' and a token to answer with."""
+    _cleanup_imports()
+    if on_clash not in ("ask", "rename", "overwrite"):
+        raise HTTPException(400, "on_clash must be ask, rename or overwrite.")
+    tok = uuid.uuid4().hex[:16]
+    dest = TMP / f"import-{tok}{portability.EXT}"
+    size = 0
+    with open(dest, "wb") as out:
+        while True:
+            chunk = await file.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > portability.MAX_TOTAL_BYTES:
+                out.close(); dest.unlink(missing_ok=True)
+                raise HTTPException(413, "That file is too large to be a voice file.")
+            out.write(chunk)
+    try:
+        res = await run_in_threadpool(_do_import, dest, on_clash)
+    except HTTPException:
+        dest.unlink(missing_ok=True)
+        raise
+    if res["status"] == "clash":
+        IMPORTS[tok] = {"path": str(dest), "at": time.time()}
+        res["token"] = tok
+    else:
+        dest.unlink(missing_ok=True)
+    return res
+
+
+class ImportAnswerReq(BaseModel):
+    on_clash: str
+    name: str | None = None
+
+
+@app.post("/api/bundles/import/{token}")
+def bundle_import_answer(token: str, req: ImportAnswerReq):
+    rec = IMPORTS.get(token)
+    if not rec or not Path(rec["path"]).is_file():
+        raise HTTPException(404, "That import has expired. Choose the file again.")
+    if req.on_clash not in ("rename", "overwrite", "cancel"):
+        raise HTTPException(400, "Choose Keep both or Replace.")
+    if req.on_clash == "cancel":
+        IMPORTS.pop(token, None)
+        Path(rec["path"]).unlink(missing_ok=True)
+        return {"status": "cancelled"}
+    res = _do_import(Path(rec["path"]), req.on_clash, clean_name(req.name) if req.name else None)
+    IMPORTS.pop(token, None)
+    Path(rec["path"]).unlink(missing_ok=True)
+    return res
+
+
+class SyncSettingsReq(BaseModel):
+    folder: str | None = None
+    auto_scan: bool | None = None
+    scan_minutes: int | None = None
+    include_model: bool | None = None
+    include_library: bool | None = None
+
+
+@app.get("/api/sync")
+def sync_get():
+    return {**portability.load_sync(DATA), "last": SYNC.last}
+
+
+@app.post("/api/sync")
+def sync_set(req: SyncSettingsReq):
+    try:
+        s = portability.save_sync(DATA, req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**s, "scan": sync_scan()}
+
+
+@app.get("/api/sync/scan")
+def sync_scan():
+    s = portability.load_sync(DATA)
+    return SYNC.scan(s["folder"], DATA, list_voices(), library=LIB)
+
+
+class SyncImportReq(BaseModel):
+    file: str
+    on_clash: str = "ask"
+
+
+def _sync_file(name: str) -> Path:
+    s = portability.load_sync(DATA)
+    if not s["folder"]:
+        raise HTTPException(400, "No sync folder is set.")
+    if not isinstance(name, str) or "/" in name or "\\" in name or name.startswith(".") or not name.lower().endswith(portability.EXT):
+        raise HTTPException(400, "Invalid file name.")
+    p = Path(s["folder"]) / name
+    if not p.is_file():
+        raise HTTPException(404, "That file is no longer in the sync folder.")
+    return p
+
+
+@app.post("/api/sync/import")
+def sync_import(req: SyncImportReq):
+    p = _sync_file(req.file)
+    if req.on_clash not in ("ask", "rename", "overwrite"):
+        raise HTTPException(400, "on_clash must be ask, rename or overwrite.")
+    # copy out of the sync folder first, so a sync client rewriting the file mid-import can't mix two versions
+    tmp = TMP / f"sync-{uuid.uuid4().hex[:8]}{portability.EXT}"
+    shutil.copy2(p, tmp)
+    try:
+        res = _do_import(tmp, req.on_clash)
+    finally:
+        tmp.unlink(missing_ok=True)
+    res["scan"] = sync_scan()
+    return res
+
+
+@app.post("/api/sync/export-all")
+def sync_export_all():
+    s = portability.load_sync(DATA)
+    try:
+        folder = portability.check_sync_folder(s["folder"], DATA)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    done, errors = [], []
+    for m in list_voices():
+        try:
+            done.append(_export_bundle(m["id"], folder, s["include_model"], s["include_library"])["name"])
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{m.get('name')}: {e}")
+    return {"exported": done, "errors": errors, "scan": sync_scan()}
+
+
+# ------------------------------------------------------------------ 1.4.3: live effect on/off + global hotkey
+class FxReq(BaseModel):
+    enabled: bool | None = None
+    toggle: bool = False
+
+
+@app.get("/api/livefx")
+def livefx_get():
+    return HOTKEY.public()
+
+
+@app.post("/api/livefx")
+def livefx_set(req: FxReq):
+    if req.toggle:
+        LIVEFX.toggle(source="app", beep=False)
+    elif req.enabled is not None:
+        LIVEFX.set(req.enabled, source="app", beep=False)
+    return HOTKEY.public()
+
+
+class HotkeyReq(BaseModel):
+    binding: str | None = None
+    clear: bool = False
+    enabled: bool | None = None
+    beep: bool | None = None
+
+
+@app.post("/api/hotkey")
+def hotkey_set(req: HotkeyReq):
+    ch: dict = {}
+    if req.clear:
+        ch["binding"] = ""
+    elif req.binding is not None:
+        ch["binding"] = req.binding
+    if req.enabled is not None:
+        ch["enabled"] = req.enabled
+    if req.beep is not None:
+        ch["beep"] = req.beep
+    prev = HOTKEY.settings()
+    try:
+        res = HOTKEY.update(ch)
+    except hotkey_mod.BindingError as e:
+        raise HTTPException(400, str(e))
+    if res.get("error") and "binding" in ch and ch["binding"]:
+        # Windows refused it (taken by another program): go back to the previous binding and say why
+        err = res["error"]
+        hotkey_mod.save_settings(DATA, {"binding": prev["binding"]})
+        res = HOTKEY.apply()
+        res["rejected"] = {"binding": ch["binding"], "error": err}
+    return res
+
+
+# ------------------------------------------------------------------ 1.4.3: appearance (themes)
+class ThemeReq(BaseModel):
+    theme: str | None = None
+    action: str | None = None        # "next" | "random"
+
+
+@app.post("/api/appearance")
+def appearance_set(req: ThemeReq):
+    cur = windowframe.load_settings(DATA)["theme"]
+    if req.action == "next":
+        new = windowframe.next_theme(cur)
+    elif req.action == "random":
+        new = windowframe.random_theme(cur)
+    elif req.theme in windowframe.THEMES:
+        new = req.theme
+    else:
+        raise HTTPException(400, "Unknown theme.")
+    windowframe.save_settings(DATA, {"theme": new})
+    if windowframe.STATE.get("mode") in ("custom", "native") and sys.platform.startswith("win"):
+        windowframe.apply_dwm_later("Phantom Voices", theme=new, attempts=2)   # recolour the native frame now
+    return windowframe.public(DATA)
+
+
+# ------------------------------------------------------------------ 1.4.3: Clean Uninstall
+def _install_dir() -> Path:
+    return Path(sys.executable).resolve().parent if FROZEN else APP_ROOT
+
+
+class UninstallPlanReq(BaseModel):
+    mode: str
+    archive_dir: str | None = None
+    remove_data: bool | None = None
+
+
+class UninstallArchiveReq(BaseModel):
+    folder: str
+    include_untrained: bool = False
+
+
+class UninstallRunReq(UninstallPlanReq):
+    confirm: str = ""
+    dry_run: bool = True
+    archive_token: str | None = None
+
+
+ARCHIVES: dict[str, dict] = {}
+
+
+def _uninstall_plan(req: UninstallPlanReq) -> dict:
+    try:
+        return uninstall_mod.plan(req.mode, _install_dir(), DATA, remove_data=req.remove_data, archive_dir=req.archive_dir, frozen=FROZEN)
+    except uninstall_mod.UninstallError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/uninstall")
+def uninstall_info():
+    vs = _voices_for_portability()
+    return {"install_dir": str(_install_dir()), "data_dir": str(DATA), "frozen": FROZEN,
+            "uninstaller": str(uninstall_mod.find_uninstaller(_install_dir()) or "") or None,
+            "voices": len(vs), "trained": sum(1 for v in vs if v["trained"]), "confirm_word": uninstall_mod.CONFIRM_WORD,
+            "can_run": sys.platform.startswith("win"), "default_archive": str(default_export_folder() / "Phantom Voices archive")}
+
+
+@app.post("/api/uninstall/plan")
+def uninstall_plan(req: UninstallPlanReq):
+    return _uninstall_plan(req)
+
+
+@app.post("/api/uninstall/archive")
+def uninstall_archive(req: UninstallArchiveReq):
+    """Path 2, step 1: export every trained voice to the chosen folder and verify each file's hashes."""
+    try:
+        uninstall_mod.plan("archive", _install_dir(), DATA, archive_dir=req.folder, frozen=FROZEN)
+        res = uninstall_mod.archive_voices(_voices_for_portability(), req.folder,
+                                           lambda vid, f: _export_bundle(vid, f, True, False),
+                                           portability.validate, trained_only=not req.include_untrained)
+    except uninstall_mod.UninstallError as e:
+        raise HTTPException(400, str(e))
+    tok = uuid.uuid4().hex[:12]
+    if res["ok"]:
+        ARCHIVES[tok] = res
+    return {**res, "token": tok if res["ok"] else None}
+
+
+@app.post("/api/uninstall/run")
+def uninstall_run(req: UninstallRunReq, request: Request):
+    if not _client_is_local(request):
+        raise HTTPException(403, "Only from this computer.")
+    if req.confirm.strip() != uninstall_mod.CONFIRM_WORD:
+        raise HTTPException(400, f"Type {uninstall_mod.CONFIRM_WORD} to confirm.")
+    if req.mode == "archive":
+        arc = ARCHIVES.get(req.archive_token or "")
+        if not arc or not arc.get("ok"):
+            raise HTTPException(400, "Archive your voices first (every file must be verified) before uninstalling.")
+        if req.archive_dir is None:
+            req.archive_dir = arc["folder"]
+    p = _uninstall_plan(req)
+    dry = bool(req.dry_run) or not sys.platform.startswith("win") or os.environ.get("PV_UNINSTALL_DRY_RUN") == "1"
+    res = uninstall_mod.run(p, dry_run=dry, pid=os.getpid())
+    if not dry:
+        def _exit_soon():
+            time.sleep(1.5)
+            os._exit(0)
+        threading.Thread(target=_exit_soon, daemon=True).start()
+    elif not req.dry_run:
+        res["note"] = "Dry run only: uninstalling runs in the Windows app."
+    return res
+
+
+# ------------------------------------------------------------------ 1.4.3: logs, crash notice, Report a bug
+_client_log_times: list[float] = []
+
+
+class ClientLogReq(BaseModel):
+    message: str = ""
+    source: str | None = None
+    line: int | None = None
+    col: int | None = None
+    stack: str | None = None
+    kind: str = "error"
+
+
+@app.post("/api/log/client")
+def client_log(req: ClientLogReq):
+    """Errors from the page (window.onerror / unhandledrejection), rate-limited."""
+    now = time.time()
+    _client_log_times[:] = [t for t in _client_log_times if now - t < 60]
+    if len(_client_log_times) >= 30:
+        return {"ok": False, "limited": True}
+    _client_log_times.append(now)
+    bugreport.log.error("UI %s: %s (%s:%s:%s)%s", req.kind[:20], req.message[:500], (req.source or "")[-120:], req.line, req.col,
+                        ("\n" + req.stack[:2000]) if req.stack else "")
+    return {"ok": True}
+
+
+@app.get("/api/report/crashes")
+def report_crashes():
+    return {"crashes": bugreport.pending_crashes(DATA)}
+
+
+@app.post("/api/report/crashes/dismiss")
+def report_crashes_dismiss():
+    bugreport.dismiss_crashes(DATA)
+    return {"ok": True}
+
+
+class ReportReq(BaseModel):
+    description: str
+    steps: str = ""
+    title: str | None = None
+    open_browser: bool = True
+
+
+def _report_settings() -> dict:
+    out: dict = {}
+    for key, fn in (("voice_settings", lambda: ENGINES.settings.public()), ("memory", lambda: MEMSET.get()),
+                    ("window", lambda: windowframe.load_settings(DATA)), ("hotkey", lambda: HOTKEY.settings()),
+                    ("sync", lambda: {**portability.load_sync(DATA), "folder": "(set)" if portability.load_sync(DATA)["folder"] else ""}),
+                    ("engine", lambda: _engine_summary()), ("queue", lambda: QUEUE.public().get("settings")),
+                    ("audio", lambda: {k: v for k, v in router.status().items() if k in ("backend", "monitor", "virtual", "monitor_volume")}),
+                    ("voices", lambda: {"count": len(list_voices()), "trained": sum(1 for v in _voices_for_portability() if v["trained"])})):
+        try:
+            out[key] = fn()
+        except Exception as e:  # noqa: BLE001
+            out[key] = f"(unavailable: {type(e).__name__})"
+    return out
+
+
+def _report_sysinfo() -> dict:
+    info: dict = {}
+    try:
+        g = ENGINES.gpu()
+        gp = (g.get("gpus") or [{}])[0]
+        info.update(gpu=gp.get("name"), gpu_driver=gp.get("driver"), vram_mb=gp.get("memory_mb"), gpus=g.get("gpus"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        amd = amd_gpu._cache
+        if amd and amd.get("cards"):
+            info["amd"] = [c["name"] for c in amd["cards"]]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        info["engine"] = _engine_summary().get("active")
+        info["device"] = (ENGINES._pub_pick() or {}).get("id")
+        info["seedvc_torch"] = getattr(seedvc_engine, "TORCH_VERSION", None)
+    except Exception:  # noqa: BLE001
+        pass
+    return info
+
+
+def _report_extra_logs() -> dict:
+    logs = {"seed-vc-worker": ENGINES.p.worker_log, "seed-vc-install": ENGINES.p.install_log, "tts-worker": DATA / "tts-worker.log",
+            "launcher": DATA / "app.log"}
+    try:
+        tl = sorted((DATA / "training").glob("*/train.log"), key=lambda p: p.stat().st_mtime)[-2:]
+        for i, p in enumerate(tl):
+            logs[f"train-{i}"] = p
+    except OSError:
+        pass
+    return logs
+
+
+@app.post("/api/report")
+def report_bug(req: ReportReq, request: Request):
+    if not req.description.strip():
+        raise HTTPException(400, "Describe what happened first.")
+    paths = bugreport.default_paths(DATA, APP_ROOT)
+    res = bugreport.build_report(DATA, req.description[:5000], req.steps[:5000], app_version=_app_version(), info=_report_sysinfo(),
+                                 settings=_report_settings(), extra_logs=_report_extra_logs(), paths=paths)
+    cfg = updater.load_config(_version_root())
+    title = req.title or ("Bug: " + re.sub(r"\s+", " ", req.description.strip())[:80])
+    url = bugreport.issue_url(title, req.description, req.steps, res["summary"], res["log_tail"], res["path"],
+                              owner=cfg.get("owner") or None, repo=cfg.get("repo") or None, paths=paths)
+    opened = False
+    if req.open_browser and _client_is_local(request) and os.environ.get("PV_NO_BROWSER_OPEN") != "1":
+        try:
+            opened = bool(webbrowser.open(url))
+        except Exception:  # noqa: BLE001
+            opened = False
+    try:
+        bugreport.dismiss_crashes(DATA)
+    except OSError:
+        pass
+    return {"zip": res["path"], "name": res["name"], "bytes": res["bytes"], "files": res["files"], "url": url, "url_length": len(url), "opened": opened}
+
+
+def _reveal_folder(p: Path, request: Request):
+    if not _client_is_local(request):
+        raise HTTPException(403, "Only from this computer.")
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", str(p)], **seedvc_engine._popen_kw())
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+    except OSError as e:
+        raise HTTPException(500, f"Could not open the folder: {e}")
+    return {"ok": True, "path": str(p)}
+
+
+@app.post("/api/logs/reveal")
+def logs_reveal(request: Request):
+    return _reveal_folder(bugreport.logs_dir(DATA), request)
+
+
+@app.post("/api/reports/reveal")
+def reports_reveal(request: Request):
+    return _reveal_folder(DATA / "reports", request)
 
 
 # ------------------------------------------------------------------ version, updates, stale-server shutdown
@@ -2227,12 +2821,18 @@ def _open_browser():
 
 def serve(open_browser=True, block=True):
     import uvicorn
+    try:   # 1.4.3: rotating data/logs/app.log and crash files
+        bugreport.setup_logging(DATA, tee=os.environ.get("PV_LOG_TEE", "1") == "1")
+        bugreport.install_crash_hooks(DATA)
+    except Exception as _e:  # noqa: BLE001
+        print("Logging setup failed:", _e)
     if not ffmpeg_ok():
         print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
     if not MEMSET.get()["free_when_idle"]:    # old behaviour: load XTTS at startup and keep it
         threading.Thread(target=_load_model_bg, daemon=True, name="pv-xtts-load").start()
     REAPER.start()
     QUEUE.start()
+    threading.Thread(target=HOTKEY.apply, daemon=True, name="pv-hotkey-apply").start()
     threading.Thread(target=_engine_bg_detect, daemon=True, name="pv-gpu-detect").start()
     if open_browser and os.environ.get("NO_BROWSER") != "1":
         threading.Thread(target=_open_browser, daemon=True).start()

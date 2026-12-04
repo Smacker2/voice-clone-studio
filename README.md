@@ -304,6 +304,121 @@ forces a backend.
 * Speak in the style you want to hear (calm → calm). Re-record if the first clone sounds off; results vary by voice.
 
 
+## New in 1.4.3
+
+### Settings menu
+All settings now live in one **Settings** menu: the **⚙ Settings ▾** button in the custom title bar, or the
+**⚙ Settings** button at the top right of the page when the standard Windows frame (or a browser) is used. Sections:
+**Appearance** (themes, custom window frame), **Live & hotkey** (effect on/off, global hotkey, beep),
+**Performance** (voice engine, processing device, GPU preset, voice reference length, memory / free when idle),
+**Training** (queue options), **Voices & sync** (sync folder, export all, import), **Updates** (check now,
+auto-install) and **Help & About** (report a bug, open logs folder, Clean Uninstall). Live quality and pitch
+matching stay in the Live panel so you can change them while talking.
+
+### Export voice / Import voice (.pvoice)
+**📦 Export voice** on a voice card writes one `<Name>-<id>.pvoice` file: the trained Seed-VC model (if any), the
+voice sample and prepared reference, the voice's Library recordings with their records, and its name and settings.
+It is a zip with a `manifest.json` (format version, app version, export time, computer name, and the size and
+sha256 of every file). Paths inside are relative; nothing refers to the computer it was made on. The older
+Chatterbox export is still there ("Chatterbox / other tools…" in the dialog).
+
+**⬆ Import voice…** (under Your voices, or drop a `.pvoice` file on that card) checks the file before writing
+anything: format version, every path (no absolute paths, no `..`, nothing outside `voice/ model/ library/
+training/`), no unlisted files, sizes, size limits and every sha256. If you already have that voice (or one with the
+same name) it asks: **Keep both** (the copy gets a new name) or **Replace existing** (the old one is first saved as a
+`.pvoice` in `data/import-backups/`). The imported voice gets its Library items re-filed and becomes active; caches
+keyed by file location rebuild on first use.
+
+### Sync folder
+In **Settings → Voices & sync** pick a folder that OneDrive, Dropbox, iCloud Drive or Syncthing already syncs.
+**Export to sync folder** (in the Export dialog) and **Export all voices to sync folder** save there (written to a
+temporary file and renamed, so sync tools never see half a file). The **☁ Sync folder** panel under Your voices lists
+the files there: **New** and **Newer than yours** get a one-click **Import** / **Update**; up-to-date ones are
+greyed. It is checked at start, every few minutes (only each file's small manifest is read) and with **Refresh**.
+The sync folder is never used as the live data folder (a folder inside, or containing, the data folder is refused).
+
+### Global hotkey: live effect on/off
+**Ctrl+Alt+V** (change it in **Settings → Live & hotkey**: click the field and press the keys; **Clear** removes it)
+switches the live effect between **ON** (your voice is converted) and **OFF / bypass** (your clean microphone goes
+straight to your headphones and the virtual mic, so Discord hears your real voice). On Windows it works while the
+app is minimized or in the background (RegisterHotKey, no admin rights). If another program already uses the
+combination, the menu says so and keeps your previous one. A short beep (optional) confirms each switch. The state
+and the binding show in the title bar (**FX ON · Ctrl+Alt+V**) and next to the Live button. Live must be running for
+the bypass to carry your mic.
+
+### Themes
+Six built-in themes: **Phantom** (violet, the default), **Neon night**, **Amber terminal**, **Steel blue**,
+**Forest** and **Daylight** (light). Pick one in **Settings → Appearance**, or use **Next theme** / **Randomize**.
+The title bar, borders, buttons, cards, tabs and inputs follow the theme, and on Windows 11 so does the standard
+window frame (DwmSetWindowAttribute). The choice is saved.
+
+### Report a bug
+Everything the app prints, plus errors from the page, goes to `data/logs/app.log` (1 MB, 5 old copies kept). A crash
+writes `data/logs/crash-<time>.txt`, and at the next start the app offers to send a report. **Settings → Help &
+About → Report a bug** builds `data/reports/report-<time>.zip` (your description, the last 500 log lines, the helper
+programs' logs, crash files, app / Windows / Python / torch versions, GPU, driver and VRAM, and settings), with
+**no voices, audio, Library or model files**, and with your user name, user folders and e-mail addresses blanked
+out. Then your browser opens a prefilled GitHub issue (kept under ~7000 characters); drag the zip into it.
+**Open logs folder** shows the logs.
+
+## AMD GPUs
+There is no AMD acceleration yet: AMD support (ROCm on supported cards) is planned for **1.5.0**. Until then, when an
+AMD card is found and no NVIDIA card is available, the Live panel and **Settings → Performance** say:
+"AMD GPU detected (<name>). AMD acceleration is coming in 1.5.0; running on CPU for now." The device list shows the
+card as **not yet supported** instead of hiding it.
+
+Planned for 1.5.0: Radeon **RX 7000** and **RX 9000** series, **Radeon Pro W7000** series and **Ryzen AI** integrated
+graphics (Radeon 880M / 890M, 8060S and similar). Other AMD cards (for example RX 6000 and older) are not on AMD's
+official ROCm list, so they will use a slower fallback (DirectML or CPU), and the app says so.
+
+## Clean Uninstall
+**Settings → Help & About → Clean Uninstall…** asks you to choose one of two paths, then to type **UNINSTALL**:
+
+1. **Remove everything**: uninstalls the program and deletes all of its data (voices, trained models, Library,
+   downloaded models, the Seed-VC environment, caches, update backups, settings).
+2. **Archive my voices, then uninstall**: exports every trained voice (model, settings and sample; optionally the
+   untrained ones too) as `.pvoice` files to a folder you pick, re-reads every file and checks its hashes, shows
+   exactly where they were saved, and only then uninstalls the program. The data folder is kept unless you also tick
+   "delete the app's data folder".
+
+**Preview (dry run)** shows exactly what would be removed without touching anything. Nothing outside the program
+folder and the data folder is ever deleted, and suspicious folders (drive roots, your home folder, Program Files...)
+are refused.
+
+How it runs: the app writes `uninstall_mode.json` into the program folder, e.g.
+`{"version": 1, "mode": "remove_all", "remove_data": true, "data_dir": "C:\\Users\\...\\AppData\\Roaming\\VoiceCloneStudio", ...}`,
+starts `unins000.exe` (Inno Setup) and closes. For the folder / zip version (no uninstaller) a small helper script in
+the temp folder waits for the app to close, then deletes the program folder (and the data folder only for
+"Remove everything"; with the folder version the data lives in `data\` inside the program folder and is kept for
+path 2).
+
+For `installer.iss` (maintainers): the uninstaller must read the marker and delete the data folder only when
+`remove_data` is true, for example:
+
+```
+[Code]
+function PVRemoveData(): Boolean;
+var S: AnsiString;
+begin
+  Result := False;
+  if LoadStringFromFile(ExpandConstant('{app}\uninstall_mode.json'), S) then
+    Result := Pos('"remove_data": true', S) > 0;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    if PVRemoveData() then
+      DelTree(ExpandConstant('{userappdata}\VoiceCloneStudio'), True, True, True);
+  if CurUninstallStep = usPostUninstall then
+    DeleteFile(ExpandConstant('{app}\uninstall_mode.json'));
+end;
+```
+
+(`[UninstallDelete] Type: filesandordirs; Name: "{app}"` already removes the program folder, including the marker.
+Read the marker at `usUninstall`, before the files are removed. Without a marker, a normal uninstall from Windows
+Settings keeps the data folder, as before.)
+
 ## Updates
 The app can check a public GitHub repository for patches at start (in the background; if you are offline it
 just continues). The repo is **https://github.com/Smacker2/voice-clone-studio** (`update_config.json`; change
@@ -311,13 +426,13 @@ the owner/name there if you fork). A `manifest.json` at the repo root lists the 
 the sha256 of each shippable file.
 
 On a newer version you see **Update X available** with the notes, **Update now** and **Later**. **Auto-install
-updates** (in the footer; **on by default**) applies the patch and restarts without waiting for a click, then
+updates** (Settings → Updates; **on by default**) applies the patch and restarts without waiting for a click, then
 shows what was installed. Apply downloads each changed file over HTTPS from `raw.githubusercontent.com` only
 (other hosts and redirects are refused), verifies sha256, backs up replaced files to `updates-backup/<old-version>/`,
 replaces them, and rolls back if anything fails. It never writes to `venv/`, `data/`, `models/`, `update_config.json`,
 or your saved voices. Allowed file types: `.py .js .css .html .png .ico .txt .md .bat .sh .vbs .json .spec .iss`.
 If `requirements.txt` changed, `pip install -r` runs inside the existing venv first. Use **Check for updates**
-in the footer any time; the current version is shown there.
+in Settings → Updates any time; the current version is shown there.
 
 The packaged Windows installer / `PhantomVoices.exe` does not use this updater (it has no source tree to patch).
 
@@ -360,6 +475,11 @@ train_queue.py   Training queue: one job at a time, auto-start, persistence in d
 library.py       Library of stored sources and clips (data/library/), linked to voices, migration of older data
 windowframe.py   custom title bar support: settings, js_api, DWM colouring, safe fallback to the native frame
 seedvc_train.py  Seed-VC fine-tune process (runs in data/engines/seed-vc-venv; fp16 + GradScaler, checkpoints)
+portability.py   1.4.3 Export / Import voice (.pvoice: manifest, hashes, safe unpacking) and the sync-folder scan
+hotkey.py        1.4.3 live effect on/off (bypass) and the global hotkey (Windows RegisterHotKey)
+uninstall.py     1.4.3 Clean Uninstall: plan (with safety checks), uninstall_mode.json marker, archive + verify, helper script
+amd_gpu.py       1.4.3 AMD GPU detection and "coming in 1.5.0" notice (no AMD backend yet)
+bugreport.py     1.4.3 data/logs (rotating app.log, crash files), Report a bug zip and the prefilled GitHub issue link
 exporter.py      Export voice for Chatterbox (zip: ref.wav, README, voice.json, optional Seed-VC model)
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
 discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
@@ -370,7 +490,7 @@ static/          single-page UI (HTML/CSS/JS, no CDN, works offline) + AudioWork
 run.sh run.bat   one-command launchers      requirements.txt
 updater.py release.py version.txt update_config.json manifest.json
 app.spec installer.iss build.bat windows/    Windows packaging kit
-data/            created at runtime: voices/, outputs/, tmp/, engines/ (Seed-VC), training/, models/finetuned/, exports/ (not in the zip).
+data/            created at runtime: voices/, outputs/, tmp/, engines/ (Seed-VC), training/, models/finetuned/, exports/, logs/, reports/, import-backups/ (not in the zip).
                  On the Windows exe, user data stays in %APPDATA%\VoiceCloneStudio
 ```
 

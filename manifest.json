@@ -1,10 +1,14 @@
 {
-  "version": "1.4.2",
-  "notes": "Training queue: line up several voices and they train one after another (reorder, cancel, resume after a restart, queue all untrained voices). Library: long samples are now kept in full and used for training automatically; clips are filed per voice with play, rename, notes, move, export and a re-cut sample window. Themed window frame with a Settings toggle.",
+  "version": "1.4.3",
+  "notes": "Export / Import voices (.pvoice) and a Sync folder; Settings menu; global hotkey for the live effect (Ctrl+Alt+V); 6 themes; Clean Uninstall; AMD GPU notice; Report a bug with logs.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "e05758a5436b19315c4225a2145064a100941c656ddae7d6a3b7ed1876b23b2d"
+      "sha256": "4764023019cd5288527d4223a7b14a660136ca6283983f80895e385f264581ab"
+    },
+    {
+      "path": "amd_gpu.py",
+      "sha256": "b4a53333ae9212fa073ff117519c33d5d34504a44531883d45e95afc14afb167"
     },
     {
       "path": "app.spec",
@@ -27,6 +31,10 @@
       "sha256": "9904b9348dbb0c5ea2fe8f714dfb9ee36bbe384d66966d28812514045c3b7d83"
     },
     {
+      "path": "bugreport.py",
+      "sha256": "2c681ed03170945c7733199075def0a57579dfa221a202ed078810898cce00e4"
+    },
+    {
       "path": "build.bat",
       "sha256": "4116021244aa922d4bd1a07a6238da464af8f886d3700f32a9b6cd446850ad57"
     },
@@ -43,6 +51,10 @@
       "sha256": "e499e804e0345b1161f13c9af4e537b36f12a99e0974b8c2b458f6b649671831"
     },
     {
+      "path": "hotkey.py",
+      "sha256": "782016a3961f15dd13acaf2eec5fd309baa7b315c61b7553a84b813a89cf4a22"
+    },
+    {
       "path": "installer.iss",
       "sha256": "80ed80d9dffc123912d60c7b6ff7eb4b6899387b556e348edf5e02efeba4b465"
     },
@@ -52,11 +64,11 @@
     },
     {
       "path": "launcher.py",
-      "sha256": "59d7aa6f2f12ecdab4db9e6f67550ad21539e8943fc9db13d8fbb64b85afb056"
+      "sha256": "48cf5181e65c588a2e71b196d9e6a22ce457cfea0dcbbd2dfcc72d8fb6203bb3"
     },
     {
       "path": "library.py",
-      "sha256": "df1b79acbb2e0a71cea1f8b4d5e85fde62a85211279a0aeaa8137886877d9de3"
+      "sha256": "fc8f92f2bbf978b342bc08905009dedb05fb88f36db0d110141a6e94b0cd8a0e"
     },
     {
       "path": "memory_manager.py",
@@ -69,6 +81,10 @@
     {
       "path": "pitch.py",
       "sha256": "f73dd946282312c3d0ccb68e76fe623b8b28237f0e3e905e6c8f8b3bfda44b44"
+    },
+    {
+      "path": "portability.py",
+      "sha256": "f20e592b214606e52e04518f2918cd0d151a3d97e3378e8875f03a9d65372c5f"
     },
     {
       "path": "refprep.py",
@@ -108,11 +124,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "22457a7c6429e32e367f2cdabcea227a2f82e157953210c7824e35c9bd76daa5"
+      "sha256": "17f3ed9a6f2abbe6b38d4ff23bc6d17834facad0badae61a3e4462037b11429c"
     },
     {
       "path": "static/app.js",
-      "sha256": "7bdb15aacfa4f04ab8a3a208a2362f78b16d9d8360d447e0f539149535fdf79b"
+      "sha256": "552170d000cdedd44a105ab962bca85429ce3a91b626a9701e55ca694ba0e63d"
     },
     {
       "path": "static/favicon.ico",
@@ -128,11 +144,11 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "5dea660d27768ee4360d1adcd1216fffa592837cfe60a80e54b2d0c7bbd36145"
+      "sha256": "54b76de474c5e27a684e87938bc11e714c2cc4e53424ad99c57754142acb8ae0"
     },
     {
       "path": "static/style.css",
-      "sha256": "e739fc4293478fb3107eab73ea1f94149a2126d767fae4906e4723de28a142a7"
+      "sha256": "f10472339a7550904c6328909b1db3ed78d71cd78c81b40747f8f0aa22997ff4"
     },
     {
       "path": "static/worklet.js",
@@ -147,12 +163,16 @@
       "sha256": "73eb38cfcc96a2a90cc946e9bc6897ef1a3da5974365dc142bf680b8fa919bfc"
     },
     {
+      "path": "uninstall.py",
+      "sha256": "a88c39f3fc2819de27febe69ecda30cbc7f58efd671c2daf28497cc779604ecb"
+    },
+    {
       "path": "updater.py",
       "sha256": "38e32ec8d56b8e9c51c2e5611330ae527651e0f24c36c78c521fd59714629bcf"
     },
     {
       "path": "version.txt",
-      "sha256": "b99b4c7cdf236f59bc9f65d963deaecae3b16a7dad87939cacb9057f7664daee"
+      "sha256": "bd31e8d9cf8d14a1e9e3fdf3b9f6a524819aed0d1b14627523c6765767c7d8f1"
     },
     {
       "path": "voice_trainer.py",
@@ -160,7 +180,7 @@
     },
     {
       "path": "windowframe.py",
-      "sha256": "ac058b37bb282650bc4d543f5ebbc92063d453ba08a0cb76dbf389928fa41989"
+      "sha256": "408087603136911867b9b0edfe8b9e0124bd28cadcaa5a10ce5cd51689b43c39"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

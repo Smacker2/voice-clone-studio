@@ -18,9 +18,25 @@ import time
 from pathlib import Path
 
 SETTINGS_NAME = "window-settings.json"
-DEFAULTS = {"custom_frame": True, "pending": None, "fallback_reason": None}
+DEFAULTS = {"custom_frame": True, "pending": None, "fallback_reason": None, "theme": "phantom"}
 # colours match static/style.css (--bg, --acc, --text)
 BG_HEX, ACCENT_HEX, TEXT_HEX = "#0e1018", "#7c6cff", "#e8ebf6"
+
+# 1.4.3: built-in themes. The page has the full palettes (static/style.css, html[data-theme=...]); these are the
+# native-frame colours (Windows 11 DwmSetWindowAttribute: caption, border, caption text, dark mode).
+THEMES = {
+    "phantom": {"label": "Phantom (violet)", "caption": "#0e1018", "border": "#7c6cff", "text": "#e8ebf6", "dark": True},
+    "neon":    {"label": "Neon night", "caption": "#08060f", "border": "#ff2bd6", "text": "#fbe9ff", "dark": True},
+    "amber":   {"label": "Amber terminal", "caption": "#0d0a05", "border": "#ffb000", "text": "#ffd98a", "dark": True},
+    "steel":   {"label": "Steel blue", "caption": "#0c121a", "border": "#3d8fe0", "text": "#e3ebf3", "dark": True},
+    "forest":  {"label": "Forest", "caption": "#08120d", "border": "#2fd27a", "text": "#e2f5ea", "dark": True},
+    "daylight": {"label": "Daylight (light)", "caption": "#f4f6fb", "border": "#5a4bff", "text": "#1b2033", "dark": False},
+}
+THEME_ORDER = list(THEMES)
+
+
+def theme_colors(name: str | None) -> dict:
+    return THEMES.get(name or "", THEMES["phantom"])
 MIN_W, MIN_H = 820, 600
 
 STATE = {"mode": "browser", "note": None}      # set by the launcher: "custom" | "native" | "browser"
@@ -49,6 +65,8 @@ def load_settings(data: Path) -> dict:
                 out["pending"] = float(raw["pending"])
             if isinstance(raw.get("fallback_reason"), str):
                 out["fallback_reason"] = raw["fallback_reason"][:300]
+            if raw.get("theme") in THEMES:
+                out["theme"] = raw["theme"]
     except (OSError, ValueError):
         pass
     return out
@@ -57,6 +75,8 @@ def load_settings(data: Path) -> dict:
 def save_settings(data: Path, changes: dict) -> dict:
     cur = load_settings(data)
     for k, v in (changes or {}).items():
+        if k == "theme" and v not in THEMES:
+            continue
         if k in DEFAULTS:
             cur[k] = v
     try:
@@ -72,7 +92,19 @@ def save_settings(data: Path, changes: dict) -> dict:
 def public(data: Path) -> dict:
     s = load_settings(data)
     return {"custom_frame": s["custom_frame"], "fallback_reason": s["fallback_reason"], "mode": STATE["mode"], "note": STATE["note"],
-            "supported": sys.platform.startswith("win")}
+            "supported": sys.platform.startswith("win"), "theme": s["theme"],
+            "themes": [{"id": k, "label": v["label"], "accent": v["border"], "caption": v["caption"], "dark": v["dark"]} for k, v in THEMES.items()]}
+
+
+def next_theme(cur: str) -> str:
+    i = THEME_ORDER.index(cur) if cur in THEME_ORDER else -1
+    return THEME_ORDER[(i + 1) % len(THEME_ORDER)]
+
+
+def random_theme(cur: str, rng=None) -> str:
+    import random
+    r = rng or random
+    return r.choice([t for t in THEME_ORDER if t != cur] or THEME_ORDER)
 
 
 # --------------------------------------------------------------------------- choosing the frame
@@ -178,6 +210,21 @@ class WindowApi:
     def close(self) -> bool:
         return self._call("destroy")
 
+    def pick_folder(self) -> str | None:
+        """1.4.3: a native folder picker for the sync / archive folder. None when cancelled or unavailable."""
+        w = self._window
+        if w is None:
+            return None
+        try:
+            import webview
+            kind = getattr(getattr(webview, "FileDialog", None), "FOLDER", None) or getattr(webview, "FOLDER_DIALOG", 20)
+            res = w.create_file_dialog(kind)
+            if res:
+                return str(res[0] if isinstance(res, (list, tuple)) else res)
+        except Exception as e:  # noqa: BLE001
+            print("folder picker failed:", e)
+        return None
+
     def set_geometry(self, x, y, w, h) -> bool:
         """Resize / move from the edge handles (frameless windows have no native resize border)."""
         try:
@@ -198,7 +245,7 @@ DWMWA_TEXT_COLOR = 36
 DWMWCP_ROUND = 2
 
 
-def apply_dwm(title: str = "Phantom Voices", attempts: int = 40, delay: float = 0.5, dwm=None, find=None) -> list:
+def apply_dwm(title: str = "Phantom Voices", attempts: int = 40, delay: float = 0.5, dwm=None, find=None, theme: str | None = None) -> list:
     """Colour the native frame (dark mode, caption, text and border colours, round corners). Returns the attributes
     that were accepted. Old Windows versions simply reject the newer attributes. No-op off Windows."""
     if not sys.platform.startswith("win") and dwm is None:
@@ -224,9 +271,10 @@ def apply_dwm(title: str = "Phantom Voices", attempts: int = 40, delay: float = 
             time.sleep(delay)
         if not hwnd:
             return done
-        for attr, val in ((DWMWA_USE_IMMERSIVE_DARK_MODE, 1), (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
-                          (DWMWA_BORDER_COLOR, colorref(ACCENT_HEX)), (DWMWA_CAPTION_COLOR, colorref(BG_HEX)),
-                          (DWMWA_TEXT_COLOR, colorref(TEXT_HEX))):
+        tc = theme_colors(theme) if theme else {"caption": BG_HEX, "border": ACCENT_HEX, "text": TEXT_HEX, "dark": True}
+        for attr, val in ((DWMWA_USE_IMMERSIVE_DARK_MODE, 1 if tc["dark"] else 0), (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND),
+                          (DWMWA_BORDER_COLOR, colorref(tc["border"])), (DWMWA_CAPTION_COLOR, colorref(tc["caption"])),
+                          (DWMWA_TEXT_COLOR, colorref(tc["text"]))):
             try:
                 if dwm(hwnd, attr, val) == 0:
                     done.append(attr)
@@ -237,6 +285,6 @@ def apply_dwm(title: str = "Phantom Voices", attempts: int = 40, delay: float = 
     return done
 
 
-def apply_dwm_later(title: str = "Phantom Voices") -> None:
-    t = threading.Thread(target=apply_dwm, args=(title,), daemon=True, name="pv-dwm")
+def apply_dwm_later(title: str = "Phantom Voices", theme: str | None = None, attempts: int = 40) -> None:
+    t = threading.Thread(target=apply_dwm, args=(title, attempts), kwargs={"theme": theme}, daemon=True, name="pv-dwm")
     t.start()
