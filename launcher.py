@@ -93,7 +93,22 @@ def start_backend():
         print("Server did not start in time; see data/app.log or the console.")
     else:
         print(f"Phantom Voices on {url}")
+    _trim_later()
     return srv, url
+
+
+def _trim_later(delay: float = 12.0) -> None:
+    """Once the window has settled, hand start-up leftovers (import-time allocations, WebView2 / .NET start-up)
+    back to the OS: gc + EmptyWorkingSet on Windows, malloc_trim on Linux. Harmless if it fails."""
+    def run():
+        try:
+            import memory_manager
+            memory_manager.release_process_memory()
+        except Exception:  # noqa: BLE001
+            pass
+    t = threading.Timer(delay, run)
+    t.daemon = True
+    t.start()
 
 
 def stop_backend(srv) -> None:

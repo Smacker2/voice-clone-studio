@@ -21,12 +21,14 @@
       else if (s.status === "error") showBanner("The voice model failed to load: " + s.error);
       else hideBanner();
       if (!s.youtube) { $("ytBtn").disabled = true; $("ytBtn").title = "yt-dlp is not installed"; }
-      if (generating) setPill($("modelPill"), $("modelPillText"), "generating", "Generating…");
+      if (generating && s.status === "loading") setPill($("modelPill"), $("modelPillText"), "loading", s.message || "Loading the model…");
+      else if (generating) setPill($("modelPill"), $("modelPillText"), "generating", "Generating…");
       else if (s.status === "ready") setPill($("modelPill"), $("modelPillText"), "ready", "Model ready");
+      else if (s.status === "idle") setPill($("modelPill"), $("modelPillText"), "ready", "Model ready (loads on use)");
       else if (s.status === "error") setPill($("modelPill"), $("modelPillText"), "error", "Error");
       else setPill($("modelPill"), $("modelPillText"), "loading", s.message || "Model loading…");
       if (s.device) { $("devicePill").hidden = false; $("devicePill").textContent = s.device === "cuda" ? "GPU" : "CPU (slower)"; }
-      modelReady = s.status === "ready";
+      modelReady = s.status === "ready" || s.status === "idle";  // idle = not in memory yet; the first generate loads it
     } catch (e) {
       setPill($("modelPill"), $("modelPillText"), "error", "Server unreachable");
     }
@@ -1031,6 +1033,60 @@
     try { vset = await api("/api/devices/apply-tier", { method: "POST" }); paintSettings(); } catch (e) { liveErr(e.message); }
   };
   loadDevices();
+
+  // ------------------------------------------------------------ 1.4.1: memory (usage, free when idle, free now)
+  const fmtMb = (mb) => mb == null ? "n/a" : mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB";
+  const fmtIdle = (s) => s == null ? "" : s < 90 ? Math.round(s) + " s" : Math.round(s / 60) + " min";
+  let memTimer = 0, memMsg = "";
+  function paintMemory(m) {
+    const set = m.settings;
+    $("memTotal").textContent = "Using " + fmtMb(m.total_mb) + " of memory (app " + fmtMb(m.app_mb) + ")";
+    const ul = $("memParts"); ul.innerHTML = "";
+    m.parts.forEach(p => {
+      const li = document.createElement("li");
+      li.textContent = p.label + ": " + (p.loaded ? (p.in_app ? "loaded (inside the app)" : fmtMb(p.mb)) +
+        (p.busy ? " — in use (" + p.busy + ")" : p.idle_s != null ? " — idle " + fmtIdle(p.idle_s) : "") : "not loaded");
+      ul.appendChild(li);
+    });
+    const g = m.gpu || {};
+    $("memGpu").textContent = g.available
+      ? "GPU memory: " + fmtMb(g.used_mb) + " of " + fmtMb(g.total_mb) + " in use by all programs" +
+        (g.per_process ? "; this app " + fmtMb(g.app_mb) : "; this app's share is not reported by the Windows driver")
+      : "No NVIDIA GPU memory reading available.";
+    $("memIdleToggle").checked = !!set.free_when_idle;
+    const sel = $("memIdleMin");
+    if (!sel.options.length) set.idle_choices.forEach(c => sel.add(new Option(c + (c === 1 ? " minute" : " minutes"), c)));
+    sel.value = String(set.idle_minutes); sel.disabled = !set.free_when_idle;
+    const ev = (m.events || []).slice(-1)[0];
+    $("memNote").textContent = memMsg || (ev ? "Last freed: " + ev.resource + " (" + ev.why + ", " + fmtIdle(ev.ago_s) + " ago)." : "");
+  }
+  async function pollMemory() {
+    clearTimeout(memTimer);
+    if (!document.hidden) {
+      try { paintMemory(await api("/api/memory")); } catch (e) { $("memTotal").textContent = "Memory usage unavailable: " + e.message; }
+    }
+    memTimer = setTimeout(pollMemory, 6000);
+  }
+  async function saveMemory(changes) {
+    try { memMsg = ""; paintMemory(await api("/api/memory/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) })); }
+    catch (e) { memMsg = e.message; pollMemory(); }
+  }
+  $("memIdleToggle").onchange = () => saveMemory({ free_when_idle: $("memIdleToggle").checked });
+  $("memIdleMin").onchange = () => saveMemory({ idle_minutes: parseInt($("memIdleMin").value, 10) });
+  $("memFree").onclick = async () => {
+    $("memFree").disabled = true;
+    try {
+      const r = await api("/api/memory/free", { method: "POST" });
+      const names = { xtts: "text-to-speech model", vc: "FreeVC", seedvc: "Seed-VC" };
+      const sk = Object.entries(r.skipped).map(([k, v]) => (names[k] || k) + " (" + v + ")");
+      memMsg = (r.freed.length ? "Freed: " + r.freed.map(k => names[k] || k).join(", ") + ". " : "Nothing was loaded that could be freed. ") +
+        (sk.length ? "Kept: " + sk.join(", ") + "." : "");
+      paintMemory(r.memory);
+      setTimeout(() => { memMsg = ""; }, 8000);
+    } catch (e) { memMsg = e.message; }
+    $("memFree").disabled = false;
+  };
+  pollMemory();
 
   // ------------------------------------------------------------ 1.4.0: Train this voice
   let trVoice = null, trTimer = 0, trSummary = null;

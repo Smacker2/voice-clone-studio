@@ -203,3 +203,7 @@ details.setup{margin-top:4px}details.setup summary{cursor:pointer;font-weight:60
 .ex-folder{width:100%;box-sizing:border-box;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin-bottom:10px}
 .ex-opt{display:block;font-size:13.5px;margin:4px 0}
 #exportDlg{max-width:520px;width:92vw}
+
+/* 1.4.1: memory box */
+.mem-parts{margin:6px 0;padding-left:18px;font-size:13px}
+#memIdleMin{background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:5px 8px}

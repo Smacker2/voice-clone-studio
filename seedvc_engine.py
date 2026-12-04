@@ -667,6 +667,9 @@ class Worker:
         self._lock = threading.Lock()
         self._lines: "queue.Queue[str | None]" = queue.Queue()
         self._next_id = 0
+        self.last_used = time.time()   # idle tracking: the server frees the worker (and its VRAM) after a quiet spell
+        self._busy = 0
+        self._meta = threading.Lock()
         self.launch = {"env": {}, "device": "auto", "precision": "fp16"}  # set by EngineManager.apply_device()
 
     def public(self) -> dict:
@@ -701,8 +704,46 @@ class Worker:
                 continue
 
     def start(self) -> dict:
-        with self._lock:
-            return self._start_locked()
+        self._enter()
+        try:
+            with self._lock:
+                return self._start_locked()
+        finally:
+            self._leave()
+
+    def _enter(self):
+        with self._meta:
+            self._busy += 1
+        self.last_used = time.time()
+
+    def _leave(self):
+        with self._meta:
+            self._busy -= 1
+        self.last_used = time.time()
+
+    @property
+    def busy(self) -> bool:
+        return self._busy > 0
+
+    def idle_for(self) -> float:
+        return max(0.0, time.time() - self.last_used)
+
+    def stop_if_idle(self, min_idle_s: float = 0.0) -> bool:
+        """Stop the worker process (freeing its RAM and VRAM) only if nothing is starting, converting or waiting
+        for it and it has been unused for min_idle_s. Never blocks. The next request restarts it automatically.
+        Returns True if a process was stopped."""
+        if self._busy > 0 or self.idle_for() < min_idle_s or not self.alive():
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._busy > 0:
+                return False
+            self._kill()
+            self.status = "stopped"
+            return True
+        finally:
+            self._lock.release()
 
     def _start_locked(self) -> dict:
         if self.alive() and self.status == "ready":
@@ -748,6 +789,13 @@ class Worker:
         return ev
 
     def convert(self, source: str, target: str, out: str, params: dict, timeout: float = 180.0) -> dict:
+        self._enter()
+        try:
+            return self._convert(source, target, out, params, timeout)
+        finally:
+            self._leave()
+
+    def _convert(self, source: str, target: str, out: str, params: dict, timeout: float = 180.0) -> dict:
         with self._lock:
             if not (self.alive() and self.status == "ready"):
                 self._start_locked()
@@ -785,7 +833,8 @@ class Worker:
                     p.stdin.flush()
                     p.wait(timeout=2)
                 except Exception:  # noqa: BLE001
-                    p.kill()
+                    from model_host import kill_tree  # ends the whole tree (a Windows venv python.exe is a launcher)
+                    kill_tree(p)
         except Exception:  # noqa: BLE001
             pass
 

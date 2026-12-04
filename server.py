@@ -24,11 +24,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import atexit
 import audio_out
 import discord_plugin
 import pitch
 import refprep
 import exporter
+import memory_manager as mm
+import model_host
 import seedvc_engine
 import voice_trainer as trainer
 import updater
@@ -90,70 +93,86 @@ router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
 discord_plugin.set_router(router)
 ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT))
 TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES)
-import atexit  # noqa: E402
-atexit.register(ENGINES.worker.stop)
+atexit.register(lambda: ENGINES.worker.stop())
 if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment with
     ENGINES.installer.state.update(status="unsupported", error="Seed-VC needs the folder version of the app (run.bat).",
                                    message="Seed-VC needs the folder version of the app (run.bat).")
 
 # ------------------------------------------------------------------ model state
-state = {"status": "loading", "message": "Starting...", "device": None, "error": None, "generating": False}
-vc_state = {"status": "idle", "message": "Not loaded yet (loads the first time you use Live)", "error": None}
-_model = None
-_vc = None
+# 1.4.1: XTTS-v2 and FreeVC each run in their own short-lived child process (tts_worker.py). They are started on
+# first use and ended again after the idle time (Settings: "Free memory when idle"), which returns all of their RAM
+# and VRAM. The packaged .exe has no separate Python, so there they stay in-process and are freed with gc.
+MEMSET = mm.MemorySettings(DATA / "memory-settings.json")
+ACTIVITY = mm.Activity()
+XTTS = model_host.ModelProc("xtts", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
+VC = model_host.ModelProc("vc", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
+atexit.register(XTTS.stop)
+atexit.register(VC.stop)
+
+_LAZY_XTTS_MSG = "Loads the first time you generate speech (frees its memory again when idle)"
+_LAZY_VC_MSG = "Not loaded yet (loads the first time you use Live)"
+state = {"status": "idle" if MEMSET.get()["free_when_idle"] else "loading",
+         "message": _LAZY_XTTS_MSG if MEMSET.get()["free_when_idle"] else "Starting...",
+         "device": None, "error": None, "generating": False}
+vc_state = {"status": "idle", "message": _LAZY_VC_MSG, "error": None}
 _vc_lock = threading.Lock()
+_xtts_lock = threading.Lock()
 _gen_lock = threading.Lock()
 
 
-def _patch_torchaudio():
-    import torch
-    import torchaudio
-    import soundfile as sf
-
-    def _sf_load(path, *a, **k):  # torchaudio >= 2.9 needs torchcodec + ffmpeg libs; soundfile is enough for wavs
-        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        return torch.from_numpy(data.T.copy()), sr
-    torchaudio.load = _sf_load
+def _on_model_freed(role: str) -> None:
+    if role == "xtts" and state["status"] == "ready":
+        state.update(status="idle", message="Memory freed (loads again when you next generate speech)")
+    elif role == "vc" and vc_state["status"] == "ready":
+        vc_state.update(status="idle", message="Memory freed (loads again when you next use Live)")
 
 
-def _torch_device():
-    import torch
-    return "cuda" if torch.cuda.is_available() else "cpu"
+XTTS.on_stop = _on_model_freed
+VC.on_stop = _on_model_freed
+
+
+def _err_text(e: BaseException) -> str:
+    return str(e) if isinstance(e, model_host.ModelError) else f"{type(e).__name__}: {e}"
 
 
 def load_model():
-    global _model
+    """Load XTTS-v2 now. Runs at startup only when 'Free memory when idle' is off; otherwise on first use."""
+    with _xtts_lock:
+        if XTTS.loaded and state["status"] == "ready":
+            return
+        try:
+            state.update(status="loading", message="Importing libraries...", error=None)
+            hf = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub"
+            first = not any(hf.glob("models--coqui--XTTS-v2*")) and not any(hf.glob("models--tts-hub--XTTS-v2*"))
+            state["message"] = ("Downloading XTTS-v2 model (~1.9 GB, first run only)..." if first else "Loading XTTS-v2 model...")
+            res = XTTS.request("load")
+            state["device"] = res.get("device") or state["device"]
+            state.update(status="ready", message="Model ready", error=None)
+        except Exception as e:  # noqa: BLE001
+            state.update(status="error", message="Model failed to load", error=_err_text(e))
+            raise
+
+
+def _load_model_bg():
     try:
-        state.update(status="loading", message="Importing libraries...")
-        _patch_torchaudio()
-        from TTS.api import TTS
-        device = _torch_device()
-        state["device"] = device
-        hf = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub"
-        first = not any(hf.glob("models--coqui--XTTS-v2*"))
-        state["message"] = ("Downloading XTTS-v2 model (~1.9 GB, first run only)..." if first else "Loading XTTS-v2 model...")
-        _model = TTS(MODEL_NAME).to(device)
-        state.update(status="ready", message="Model ready", error=None)
-    except Exception as e:  # noqa: BLE001
-        state.update(status="error", message="Model failed to load", error=f"{type(e).__name__}: {e}")
+        load_model()
+    except Exception:  # noqa: BLE001  (the error is shown in the status pill)
+        pass
 
 
 def ensure_vc():
     """Load the FreeVC voice-conversion model on first use (~0.9 GB download the first time)."""
-    global _vc
     with _vc_lock:
-        if _vc is not None:
-            return _vc
+        if VC.loaded and vc_state["status"] == "ready":
+            return VC
         try:
             vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...", error=None)
-            _patch_torchaudio()
-            from TTS.api import TTS
-            _vc = TTS(VC_MODEL_NAME).to(_torch_device())
-            vc_state.update(status="ready", message="Voice changer ready")
+            VC.request("load")
+            vc_state.update(status="ready", message="Voice changer ready", error=None)
         except Exception as e:  # noqa: BLE001
-            vc_state.update(status="error", message="Voice-conversion model failed to load", error=f"{type(e).__name__}: {e}")
+            vc_state.update(status="error", message="Voice-conversion model failed to load", error=_err_text(e))
             raise
-        return _vc
+        return VC
 
 
 # ------------------------------------------------------------------ voice catalog
@@ -298,8 +317,11 @@ def _version_root() -> Path:
 
 @app.get("/api/status")
 def status():
+    st = dict(state)
+    if st["status"] == "ready" and not XTTS.loaded:   # the process went away (idle unload or crash)
+        st.update(status="idle", message=_LAZY_XTTS_MSG)
     return {
-        **state, "vc": vc_state,
+        **st, "vc": vc_state,
         "ffmpeg": ffmpeg_ok(), "ffmpeg_message": None if ffmpeg_ok() else FFMPEG_MISSING,
         "languages": LANGUAGES, "audio_exts": sorted(AUDIO_EXTS), "video_exts": sorted(VIDEO_EXTS),
         "max_sample_seconds": MAX_SAMPLE_SECONDS, "youtube": yt_available(),
@@ -653,9 +675,15 @@ class GenRequest(BaseModel):
     sample_id: str = ""     # alias of voice_id (older clients)
 
 
+def _xtts_generate(text: str, sample: Path, language: str, out: Path) -> None:
+    if not XTTS.loaded or state["status"] != "ready":
+        load_model()          # first use (or first use after the idle unload)
+    XTTS.request("tts", text=text, speaker_wav=str(sample), language=language, out=str(out))
+
+
 @app.post("/api/generate")
 async def generate(req: GenRequest):
-    if state["status"] != "ready" or _model is None:
+    if state["status"] == "loading" and not MEMSET.get()["free_when_idle"]:
         raise HTTPException(503, "The model is not ready yet: " + (state.get("error") or state["message"]))
     text = req.text.strip()
     if not text:
@@ -675,13 +703,13 @@ async def generate(req: GenRequest):
         cleanup_old(OUTPUTS)
         out = OUTPUTS / f"{uuid.uuid4().hex[:12]}.wav"
         t0 = time.time()
-        await run_in_threadpool(lambda: _model.tts_to_file(text=text, speaker_wav=str(sample), language=req.language, file_path=str(out)))
+        await run_in_threadpool(_xtts_generate, text, sample, req.language, out)
         return {"url": f"/api/output/{out.name}", "duration": round(wav_duration(out), 2),
                 "seconds_taken": round(time.time() - t0, 1), "voice_id": vid}
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, f"Generation failed: {type(e).__name__}: {e}")
+        raise HTTPException(500, f"Generation failed: {_err_text(e)}")
     finally:
         state["generating"] = False
         _gen_lock.release()
@@ -798,18 +826,22 @@ def convert_phrase(audio16k: np.ndarray, target_wav: Path):
     """FreeVC: speech in the user's own voice -> same words in the target (cloned) voice. Returns (int16 array, sr).
     Kept as the FreeVC engine; use convert_audio() to go through the engine selector."""
     import soundfile as sf
-    vc = ensure_vc()
-    src = TMP / f"live_{uuid.uuid4().hex[:8]}.wav"
+    ensure_vc()
+    tag = uuid.uuid4().hex[:8]
+    src = TMP / f"live_{tag}.wav"
+    dst = TMP / f"live_{tag}_out.wav"
     try:
         sf.write(str(src), audio16k, LIVE_IN_SR, subtype="PCM_16")
-        out = vc.voice_conversion(source_wav=str(src), target_wav=str(target_wav))
+        res = VC.request("vc", source=str(src), target=str(target_wav), out=str(dst))
+        out, _sr = sf.read(str(dst), dtype="float32", always_2d=False)
     finally:
         src.unlink(missing_ok=True)
+        dst.unlink(missing_ok=True)
     out = np.asarray(out, dtype=np.float32).squeeze()
     peak = float(np.max(np.abs(out))) if len(out) else 0.0
     if peak > 1.0:
         out = out / peak
-    sr = int(getattr(getattr(vc, "synthesizer", None), "output_sample_rate", 0) or 24000)
+    sr = int(res.get("sr") or _sr or 24000)
     return (out * 32767).astype(np.int16), sr
 
 
@@ -1028,7 +1060,7 @@ async def live_test_convert(rid: str, req: TestConvertReq):
     if planned == "freevc" and vc_state.get("status") == "error":
         raise HTTPException(503, "The voice-conversion model failed to load: " + (vc_state.get("error") or "unknown error"))
     # let the UI know if this is the first (slow) load
-    if planned == "freevc" and _vc is None and vc_state.get("status") != "ready":
+    if planned == "freevc" and not VC.loaded and vc_state.get("status") != "ready":
         vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...")
     audio = _load_mono(src)
     t0 = time.time()
@@ -1086,6 +1118,7 @@ async def ws_live(ws: WebSocket):
     tracker = pitch.PitchTracker(None)
     ratios: list[float] = []
     last_suggest = [0.0]
+    live_counted = False
 
     async def worker():
         nonlocal seq
@@ -1163,6 +1196,9 @@ async def ws_live(ws: WebSocket):
                         except Exception as e:  # noqa: BLE001
                             await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
                     task = asyncio.create_task(worker())
+                    if not live_counted:
+                        live_counted = True
+                        ACTIVITY.live_enter()      # nothing is freed from under a running Live session
                     await ws.send_json({"type": "ready", "voice_id": vid, "backend": router.backend,
                                         "engine": session_engine, "engine_label": seedvc_engine.ENGINE_LABELS[session_engine],
                                         "mode": "Live (voice conversion, near-live, phrase by phrase)"})
@@ -1182,6 +1218,8 @@ async def ws_live(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        if live_counted:
+            ACTIVITY.live_exit()
         if task:
             await q.put(None)
             try:
@@ -1189,6 +1227,98 @@ async def ws_live(ws: WebSocket):
             except Exception:  # noqa: BLE001
                 task.cancel()
 
+
+
+# ------------------------------------------------------------------ memory (1.4.1): idle unload, usage, free now
+def _seedvc_worker():
+    return ENGINES.worker
+
+
+def _seedvc_busy() -> str | None:
+    w = _seedvc_worker()
+    if getattr(w, "busy", False):
+        return "it is converting right now"
+    if ACTIVITY.live_active():
+        return "Live is running"
+    if TRAINER.busy():
+        return "a voice is training"
+    return None
+
+
+def _res_seedvc() -> mm.Resource:
+    return mm.Resource(
+        "seedvc", "Seed-VC voice engine",
+        loaded=lambda: bool(getattr(_seedvc_worker(), "alive", lambda: False)()),
+        idle_s=lambda: float(getattr(_seedvc_worker(), "idle_for", lambda: 0.0)()),
+        busy_reason=_seedvc_busy,
+        unload=lambda: bool(getattr(_seedvc_worker(), "stop_if_idle", lambda *_: False)(0.0)))
+
+
+def _res_proc(name: str, label: str, proc: model_host.ModelProc, live_guard: bool) -> mm.Resource:
+    def busy():
+        if proc.busy:
+            return "it is working right now"
+        if live_guard and ACTIVITY.live_active():
+            return "Live is running"
+        return None
+    return mm.Resource(name, label, loaded=proc.alive, idle_s=proc.idle_for, busy_reason=busy,
+                       unload=lambda: proc.stop_if_idle(0.0))
+
+
+RESOURCES = [_res_proc("xtts", "Text-to-speech model (XTTS)", XTTS, False),
+             _res_proc("vc", "FreeVC voice changer", VC, True),
+             _res_seedvc()]
+REAPER = mm.IdleReaper(MEMSET, RESOURCES, after_free=mm.release_process_memory)
+atexit.register(REAPER.stop)
+
+
+def _memory_snapshot() -> dict:
+    me = os.getpid()
+    app = mm.process_memory(me, children=False)  # the model processes are listed (and counted) separately
+    pids = list(app.get("pids") or [me])
+    parts = []
+    total = app["mb"] or 0.0
+    w = _seedvc_worker()
+    wpid = getattr(getattr(w, "proc", None), "pid", None)
+    for r, proc_pid, inproc in ((RESOURCES[0], XTTS.pid, FROZEN), (RESOURCES[1], VC.pid, FROZEN), (RESOURCES[2], wpid, False)):
+        loaded = bool(r.loaded())
+        mb = None
+        if loaded and proc_pid and not inproc:
+            pm = mm.process_memory(proc_pid)
+            mb = pm["mb"]
+            pids += pm["pids"]
+            total += mb or 0.0
+        parts.append({"name": r.name, "label": r.label, "loaded": loaded, "mb": mb, "in_app": bool(inproc and loaded),
+                      "idle_s": round(r.idle_s(), 1) if loaded else None, "busy": r.busy_reason() if loaded else None})
+    gpu = mm.gpu_usage(pids)
+    return {"settings": MEMSET.public(), "app_mb": app["mb"], "total_mb": round(total, 1), "parts": parts, "gpu": gpu,
+            "live_sessions": ACTIVITY.live_sessions, "training": bool(TRAINER.busy()),
+            "events": [{"resource": e["resource"], "why": e["why"], "ago_s": round(time.time() - e["t"])} for e in REAPER.events[-5:]]}
+
+
+@app.get("/api/memory")
+def memory_status():
+    return _memory_snapshot()
+
+
+class MemorySettingsReq(BaseModel):
+    free_when_idle: bool | None = None
+    idle_minutes: int | None = None
+
+
+@app.post("/api/memory/settings")
+def memory_settings(req: MemorySettingsReq):
+    try:
+        MEMSET.update(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return _memory_snapshot()
+
+
+@app.post("/api/memory/free")
+def memory_free():
+    res = REAPER.free_now()
+    return {**res, "memory": _memory_snapshot()}
 
 
 # ------------------------------------------------------------------ voice engine (Seed-VC / FreeVC)
@@ -1675,7 +1805,9 @@ def serve(open_browser=True, block=True):
     import uvicorn
     if not ffmpeg_ok():
         print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
-    threading.Thread(target=load_model, daemon=True).start()
+    if not MEMSET.get()["free_when_idle"]:    # old behaviour: load XTTS at startup and keep it
+        threading.Thread(target=_load_model_bg, daemon=True, name="pv-xtts-load").start()
+    REAPER.start()
     threading.Thread(target=_engine_bg_detect, daemon=True, name="pv-gpu-detect").start()
     if open_browser and os.environ.get("NO_BROWSER") != "1":
         threading.Thread(target=_open_browser, daemon=True).start()

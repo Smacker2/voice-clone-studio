@@ -1,14 +1,14 @@
 {
-  "version": "1.4.0",
-  "notes": "Train this voice: fine-tune Seed-VC on a character's audio (background job with progress, cancel/resume, fp16). Faster Seed-VC (fp16 vocoder, warm-up, fewer resamples, per-stage timings, reference length option). Settings device picker and GPU-tier presets. Export voice for Chatterbox (zip with a clean 24 kHz ref.wav). Fixed the false Stitched warning on noise-gated game audio.",
+  "version": "1.4.1",
+  "notes": "Much lower idle memory. Voice models (text-to-speech XTTS, FreeVC) now load only when you use them, run in their own helper process and are freed after 5 idle minutes; the Seed-VC worker and its GPU memory are freed the same way (never during Live or training). New Settings: Free memory when idle (on, 1-30 min) with RAM and GPU readout and a Free memory now button. First use after a quiet spell takes a little longer to load.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "2bd6b3e98103d2c2382ba02403659896199242a1214e5f89a0e9d85905146f54"
+      "sha256": "c05a6cb472b3bfbdfa4ca7dea3a726b685a8563fc2a8ab451e1e1e5789d8ac46"
     },
     {
       "path": "app.spec",
-      "sha256": "c6199f5ed32c18a7e85723eadd67dd02c2f8ddd76bdb349f41e6e17ca852f9ac"
+      "sha256": "b4548dcc53470d82d33eac39c21528fde820bf6c7390c8ccb008cec7f29d8221"
     },
     {
       "path": "assets/icon-512.png",
@@ -44,7 +44,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "95d0ece03a2c20712fd403f89ad2e8850fddb6631672a3d7398ea2fe2d9aacd9"
+      "sha256": "592b83b14a6f30ef397b506629fd178f34acfc051d3620dc0c50f67d7ede6b21"
     },
     {
       "path": "launch-hidden.vbs",
@@ -52,7 +52,15 @@
     },
     {
       "path": "launcher.py",
-      "sha256": "c7ef8469fa23434afa2ced62244eec2bb3ef85d4496f539990f3a4c15fdd8d27"
+      "sha256": "bb81c1857fdf3fc30d9d628ac3db9e6cd38116f3d30876eec646ad241aac4de1"
+    },
+    {
+      "path": "memory_manager.py",
+      "sha256": "addcc797d1797fe54f07055f9169fa1d41b3c6a70fc33808ee2852116872f746"
+    },
+    {
+      "path": "model_host.py",
+      "sha256": "db9e58bd879bd01f51babe856595cddab1e46d636f7a11f79357f802909cbf66"
     },
     {
       "path": "pitch.py",
@@ -84,7 +92,7 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "9c720359e2328fe6a01a2b93667b7f583d61ebb1fc5b9805aa8e94f7b95e31bf"
+      "sha256": "cc16a511beebe268a83c1a579d12b88142c354b40181d80ecbd03d7ddcdf5dc2"
     },
     {
       "path": "seedvc_train.py",
@@ -96,11 +104,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "5cdb2b37ae90641f9d1a9fe9e60bfdf42b563cb3647cd05a8087995ec7a05352"
+      "sha256": "8f66062680d5fd29bb4bec02fea28cd7410c0e8b9495e33919d4ca176e575995"
     },
     {
       "path": "static/app.js",
-      "sha256": "7a0f309208760e30f3eb93909188496cf1def9f6636353fcc2f6a749be74f150"
+      "sha256": "e4fef517bbfab6c8d854eae5dfeed6d2970a593b4905e2ed867bc0e0f59fd327"
     },
     {
       "path": "static/favicon.ico",
@@ -116,15 +124,19 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "77d8947993769470f0fa829020aee388e5e4bbcd185d6b02b193f0c1436aadeb"
+      "sha256": "9a913d8ef33e28751629fab978d913beffdb5a41ed8fb821d4d09904fbea4efc"
     },
     {
       "path": "static/style.css",
-      "sha256": "581fabc29ea74fa0d8654c518a74342a435eecb29717815bc5b0d979039c879f"
+      "sha256": "8592eb37c5f37b8e54517cb29538ea25474328821bee26c000b65c199e4907d8"
     },
     {
       "path": "static/worklet.js",
       "sha256": "ddc68f6d7d7fb196ab0581d8e07f34f50d550341320597252f7bd5b4818c3974"
+    },
+    {
+      "path": "tts_worker.py",
+      "sha256": "73eb38cfcc96a2a90cc946e9bc6897ef1a3da5974365dc142bf680b8fa919bfc"
     },
     {
       "path": "updater.py",
@@ -132,7 +144,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "78b591400c56b7b67b8cb3b2b8a8e65e9093897f02ce0878e6b5405c68620fa7"
+      "sha256": "7d072b48526b023950e4c48db01e8c273554a6401119f5691e7589ba9bc65d9d"
     },
     {
       "path": "voice_trainer.py",

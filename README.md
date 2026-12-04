@@ -206,6 +206,22 @@ Downloads folder or a folder you choose, then offers *Download* and *Show in fol
 longer reported as "Stitched". A file counts as gated when most of its pauses longer than 0.3 s contain digital
 silence. Those gaps are then treated as pauses inside one take.
 
+**Memory (1.4.1).** Before 1.4.1 the app loaded the text-to-speech model (XTTS-v2) at start-up and kept it, which
+cost around 1 GB or more of RAM even when idle. Now the models load only when you use them and are freed again after
+a quiet spell:
+* **XTTS** (typing text) and **FreeVC** (the Live fallback) each run in their own helper process
+  (`tts_worker.py`). The first *Generate* after start-up (or after the models were freed) takes the model-load time
+  extra (about 10-25 s); later ones are as fast as before. When the helper ends, *all* of its memory (RAM, the CUDA
+  context and VRAM) goes back to Windows.
+* The **Seed-VC worker** (and its GPU memory) is stopped after the idle time too and restarts by itself on the next
+  Live start or test clip (about 10-60 s on a GPU).
+* Nothing is freed while **Live** is running, a voice is **training**, or a request is in progress.
+* **Settings (Live tab, Memory):** **Free memory when idle** (on by default; 1, 2, 5, 10 or 30 minutes, default 5),
+  the current RAM of the app and of each helper, GPU memory, and a **Free memory now** button. Turn the setting off to
+  get the old behaviour (XTTS loaded at start-up and kept).
+* The idle app (window + server, nothing loaded) is now roughly 80-150 MB; while a model is loaded the usage is the
+  same as before. The Windows WebView2 window is a separate Edge process outside these numbers.
+
 **Headphones warning:** if the monitor plays through speakers your mic picks it up and you get a loud feedback squeal.
 Wear headphones, or switch the monitor off.
 
@@ -301,6 +317,9 @@ server.py        FastAPI backend: catalog, upload/ffmpeg, YouTube, XTTS, live We
 seedvc_engine.py Seed-VC: GPU check, one-time installer, warm worker client, engine choice (Auto / Seed-VC / FreeVC)
 seedvc_worker.py Seed-VC inference process (runs in data/engines/seed-vc-venv)   requirements-seedvc.txt  its pins
 refprep.py       reference preparation + quality report (best single take 15-25 s or stitched; loudness) for both engines
+tts_worker.py    XTTS-v2 / FreeVC model process (loads on first use; ended after the idle time to free RAM and VRAM)
+model_host.py    starts, talks to and stops those model processes (lazy start, idle checks, in-process mode for the exe)
+memory_manager.py  "Free memory when idle" settings, idle reaper, Live guard, RAM / GPU memory readouts
 pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
 voice_trainer.py Train this voice: dataset prep, background job (state, resume, cancel), trained-model selection
 seedvc_train.py  Seed-VC fine-tune process (runs in data/engines/seed-vc-venv; fp16 + GradScaler, checkpoints)

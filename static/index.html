@@ -260,6 +260,21 @@
           </div>
           <p class="muted small" id="tierNote"></p>
         </div>
+        <div class="device-box memory-box" id="memoryBox">
+          <div class="vc-row">
+            <b>Memory</b>
+            <span class="muted" id="memTotal">checking…</span>
+            <button type="button" class="btn small" id="memFree" title="Unloads the voice models that are not in use right now. They load again the next time you use them.">Free memory now</button>
+          </div>
+          <ul class="mem-parts" id="memParts"></ul>
+          <p class="muted small" id="memGpu"></p>
+          <div class="vc-row">
+            <label class="ex-opt"><input type="checkbox" id="memIdleToggle" checked> Free memory when idle</label>
+            <select id="memIdleMin" aria-label="Free memory after this much idle time"></select>
+            <span class="muted small">Unloads unused voice models (and the Seed-VC worker's GPU memory) after this long. Never while Live is running or a voice is training. The next use loads them again, which takes longer the first time.</span>
+          </div>
+          <p class="muted small" id="memNote"></p>
+        </div>
         <div class="engine-install" id="engineInstall" hidden>
           <div class="muted" id="engineStep"></div>
           <div class="eprog"><div class="ebar" id="engineBar"></div></div>
