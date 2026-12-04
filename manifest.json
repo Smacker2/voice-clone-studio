@@ -1,0 +1,118 @@
+{
+  "version": "1.1.0",
+  "notes": "Phantom Voices 1.1.0: auto-updates, desktop window, Discord plugin, test-clip playback, app icon, and the Phantom Voices name. Saved voices stay in their existing folders.",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "95de5dd9b0274435aafaa6e64634326648b704fe081f1bf0f6d2cff55fcf91fd"
+    },
+    {
+      "path": "app.spec",
+      "sha256": "c6199f5ed32c18a7e85723eadd67dd02c2f8ddd76bdb349f41e6e17ca852f9ac"
+    },
+    {
+      "path": "assets/icon-512.png",
+      "sha256": "b26aa0d541de7ce76b0e99ded7bff2cd26376d13ef70f34d91b29ac8359731ff"
+    },
+    {
+      "path": "assets/icon.ico",
+      "sha256": "2eb85d72260396d6d3d03514cde011213fdbfef6c368742304297a664e7f43dc"
+    },
+    {
+      "path": "assets/icon.png",
+      "sha256": "8c722f32b698b5502f1aec4d81992c050eeeffde78fda67a80e09b2cf4394ce0"
+    },
+    {
+      "path": "audio_out.py",
+      "sha256": "9904b9348dbb0c5ea2fe8f714dfb9ee36bbe384d66966d28812514045c3b7d83"
+    },
+    {
+      "path": "build.bat",
+      "sha256": "4116021244aa922d4bd1a07a6238da464af8f886d3700f32a9b6cd446850ad57"
+    },
+    {
+      "path": "create-shortcut.bat",
+      "sha256": "02272828a6bbccf4c8117c98f4650b42dfee57abdc7e14f7c7f12787a95901d5"
+    },
+    {
+      "path": "discord_plugin.py",
+      "sha256": "feec011513f6c16b6858461eeb3039ff77cdaf42c5b9a56db89ba82eb4545b2a"
+    },
+    {
+      "path": "installer.iss",
+      "sha256": "2dc25f5f5a123b9824e961558cef3c9d965218c12230d452b824607950da5603"
+    },
+    {
+      "path": "launch-hidden.vbs",
+      "sha256": "54e7194d3bee7219c78dbad082284dea9fbe7336e430bdaf41c4e5bfeb63a596"
+    },
+    {
+      "path": "launcher.py",
+      "sha256": "dc9625c4a10529a78f7979a675278df565f40209c0bb0f99ed463575d45f3312"
+    },
+    {
+      "path": "manifest.json",
+      "sha256": "169cd6ea88eb1cd90b38ee4e2b121c919521b802aee3beca3f08a9cf1dc9864c"
+    },
+    {
+      "path": "release.py",
+      "sha256": "7d20e512ccd1a5ecf0e1131d23e90c8a78eedfb86baa735281e4a38f70dcbde3"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "6bc5f47bffcf34f17c63757f452b9f2b7d36c43219a384e4b854249f7b12ba23"
+    },
+    {
+      "path": "run.bat",
+      "sha256": "17ad0af37f07efd7ed6d39c64cf865efd3319ee5704bbc1324027611f8ff23a6"
+    },
+    {
+      "path": "run.sh",
+      "sha256": "c59df3c78e683e79a5b585203c7a1f3de5d24e5d377f40f305da40678103b787"
+    },
+    {
+      "path": "server.py",
+      "sha256": "52990aa6fc18595af8981d76fa9e721e12929c206b47ebed027f715a832a6c4a"
+    },
+    {
+      "path": "static/app.js",
+      "sha256": "804362840cfa016863abf6183de234fa9161d81ac11c6fc5c1878e6457cd35f0"
+    },
+    {
+      "path": "static/favicon.ico",
+      "sha256": "3eab093e648aebb1f7c88af96f4a13fcf01d97c9604d3682ca7d79b29171e4bd"
+    },
+    {
+      "path": "static/favicon.png",
+      "sha256": "88b99fa279bf519e2070633d05314a93f3070a51862c3d9efc7cc2ec3a69e00d"
+    },
+    {
+      "path": "static/icon.png",
+      "sha256": "22ab86c3d5112b0026d3256df8296257b15e7e938cd910dda4dfb081fea9255a"
+    },
+    {
+      "path": "static/index.html",
+      "sha256": "b0f9e44d633f0ca9c6217e7a11d6d67998abddae2bd78997ed9c4f208ecf9037"
+    },
+    {
+      "path": "static/style.css",
+      "sha256": "da067ca499dce0a3bd9ef731e9c6116adcb1377c9d5b8ef74313edcffa2b0072"
+    },
+    {
+      "path": "static/worklet.js",
+      "sha256": "ddc68f6d7d7fb196ab0581d8e07f34f50d550341320597252f7bd5b4818c3974"
+    },
+    {
+      "path": "updater.py",
+      "sha256": "67201fa7878b80477ac60632348909c1de457d7605394211c2f53b154db2dd65"
+    },
+    {
+      "path": "version.txt",
+      "sha256": "1575e1af4a95f12f70b4ee6a6adce8160953d93ea17dc2611b90883ccc3ad3b8"
+    },
+    {
+      "path": "windows/AFTER_INSTALL.txt",
+      "sha256": "bad00007249173aad0324f1388862e5675aaf7b2291612e9e52861d8eaf4bdd7"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Core voice-cloning model (Coqui XTTS-v2 via the maintained fork)
+coqui-tts[codec]>=0.27   # [codec] = torchcodec, required by coqui-tts import check on PyTorch >= 2.9
+# coqui-tts 0.28 breaks with transformers 5.x (XTTS generation fails), so stay on 4.x
+transformers>=4.57,<5
+six
+# NOTE: torch and torchaudio are installed by run.sh / run.bat (CPU build by default, CUDA if an NVIDIA GPU is found)
+torch>=2.2
+torchaudio>=2.2
+# Web backend
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+soundfile>=0.12
+# audio output routing for monitor + virtual mic (PortAudio is bundled on Windows/macOS; Linux falls back to PulseAudio `pacat`)
+sounddevice>=0.4
+numpy
+# YouTube audio download. YouTube changes often - update now and then: pip install -U yt-dlp
+yt-dlp
+
+# Native desktop window (WebView2 on Windows, Cocoa on macOS). Linux is optional (needs GTK or Qt).
+# run.bat also installs this into an *existing* venv if it is missing (not only on first create).
+pywebview>=5; sys_platform == "win32" or sys_platform == "darwin"

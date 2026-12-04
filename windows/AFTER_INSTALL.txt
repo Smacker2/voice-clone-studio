@@ -1,0 +1,25 @@
+Phantom Voices is installed.
+
+FIRST RUN (needs internet once)
+  The voice model (Coqui XTTS-v2, about 1.9 GB) downloads the first time you start the app. The live voice
+  changer downloads a second model (FreeVC, about 0.9 GB) the first time you press Start in the Live tab.
+  They are stored in %APPDATA%\VoiceCloneStudio\models and are not removed when you uninstall.
+
+DISCORD / VIRTUAL MICROPHONE (optional)
+  The live voice changer can feed Discord through a virtual cable. That driver is a separate install and is NOT
+  included: install the free "VB-Audio Virtual Cable" from https://vb-audio.com/Cable/ and restart the app.
+  In the app: Live tab -> Virtual mic output = "CABLE Input".  In Discord: Input Device = "CABLE Output".
+  Wear headphones while the monitor is on, or the microphone will pick up the speakers (feedback).
+
+ETHICS / LICENSE
+  Only clone voices you have permission to use. The XTTS-v2 model is under the Coqui Public Model License
+  (non-commercial). By using the app you accept that license.
+
+DATA LOCATION
+  Saved voices and settings stay in %APPDATA%\VoiceCloneStudio so catalogs from earlier versions (when the
+  app was called Voice Clone Studio) are still found automatically. Nothing is moved or deleted on upgrade.
+
+UPDATES
+  When you run the folder install (run.bat) the app can check GitHub for patches and install them after you
+  confirm, or automatically if Auto-install updates is on (it is on by default). The packaged installer /
+  PhantomVoices.exe does not use that path; download a new installer when one is published.

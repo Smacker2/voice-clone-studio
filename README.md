@@ -1,0 +1,205 @@
+# Phantom Voices
+
+A local, private voice-cloning app. Give it a few seconds of a voice (record it, upload audio or video, or paste a
+YouTube link), then:
+
+* **Studio** – type text and hear it in the cloned voice (Coqui **XTTS-v2**, 17 languages).
+* **Live voice changer** – speak into your microphone and hear yourself converted to the cloned voice
+  (**FreeVC** voice conversion), with a headphone monitor and a virtual microphone for Discord.
+* **Voice catalog** – every sample you add is saved as a named voice you can preview, rename, delete and switch between.
+
+Everything runs on your computer. No cloud accounts, no paid APIs. (Internet is used for the one-time model
+download, optional YouTube audio download, and optional GitHub update checks.)
+
+> **Ethics:** only clone voices you have permission to use (your own, or with the owner's clear consent). Do not use
+> cloned voices to deceive, impersonate or harass anyone. The XTTS-v2 model is released under the
+> **Coqui Public Model License (CPML) – non-commercial use**; the launchers set `COQUI_TOS_AGREED=1`, which accepts that
+> license non-interactively, so by running the app you agree to it (https://coqui.ai/cpml).
+
+## Quick start (one command)
+
+| OS | Command |
+|----|---------|
+| Windows | double-click `run.bat` — opens a **native desktop window** (no browser tab, no address bar) |
+| macOS / Linux | `./run.sh` — same idea when pywebview is available; otherwise your browser |
+
+Each launcher creates a virtual environment (`venv/`), installs `requirements.txt` (plus PyTorch: a small CPU build, or
+CUDA if an NVIDIA GPU is found), starts the local server on **http://127.0.0.1:7860**, and opens **Phantom Voices**
+in its own window. First start takes a few minutes for the install. Needs **Python 3.10 – 3.14** and **ffmpeg** (with
+`ffprobe`) on your PATH:
+
+* macOS `brew install ffmpeg` · Ubuntu/Debian `sudo apt install ffmpeg` · Windows `winget install Gyan.FFmpeg`
+
+On Windows `run.bat` still auto-installs ffmpeg and Python 3.12 with winget if they are missing. It also installs the
+**Edge WebView2** runtime with winget if needed (Windows 10/11 usually already have it) and installs **pywebview**
+into the venv — including an *existing* venv from an earlier zip (`venv\Scripts\python -m pip install pywebview`).
+If the desktop window cannot start, the app falls back to your default browser and tells you why.
+
+Optional: `create-shortcut.bat` (or say yes when `run.bat` asks once) puts a **Phantom Voices** shortcut on your
+Desktop that launches with no console window. To force the browser: `venv\Scripts\python launcher.py --browser`.
+
+### First-run downloads
+* **XTTS-v2 model ≈ 1.9 GB**, downloaded automatically on first start (the status pill shows progress). Cached afterwards.
+* **FreeVC voice-conversion model ≈ 0.9 GB**, downloaded the first time you press *Start* in the Live tab.
+* PyTorch CPU wheels ≈ 0.2–0.8 GB depending on the OS.
+
+### Speed (CPU vs GPU)
+* **CPU only (works everywhere):** typed text is generated at roughly real time to 2x slower than real time on a modern
+  8-core CPU (measured here: about 3–6 s to speak a 2–5 second sentence). Slower CPUs take longer.
+* **NVIDIA GPU (CUDA):** several times faster than real time; the launcher installs CUDA PyTorch automatically.
+* **Live changer on CPU (measured here, 8 cores):** about 1.8 s to convert a 5-second phrase.
+  Total delay after you stop speaking ≈ 0.45 s pause detection + conversion time ≈ **2–3 s**.
+
+## Using it
+
+### 1. Voice sample (three ways, tabs)
+* **Audio** – click *Record* (live waveform meter) and speak, or drop/browse an audio file
+  (wav, mp3, m4a, aac, ogg, opus, flac, webm, wma).
+* **Video** – drop mp4, webm, mov or avi. *Audio is pulled out of the video first* with ffmpeg (mono, 22.05 kHz wav).
+  A video without an audio track gives a clear error.
+* **YouTube link** – paste a youtube.com / youtu.be link. Optional **Start** and **End** times (mm:ss or h:mm:ss;
+  both optional, Start defaults to 0:00, End must be after Start) select the clip; it is still capped at 30 seconds.
+  Only the audio of that clip is downloaded with `yt-dlp` ("Downloading audio…" then "Extracting audio…").
+  Tip: pick a clip with one speaker and no music or sound effects, about 10 to 30 seconds.
+  Clear errors for private, age-restricted, unavailable, live, failed/offline downloads, or a start time past the end
+  of the video. **Only use this for content you are allowed to clone.**
+  YouTube changes often, so update the downloader now and then: `venv/bin/pip install -U yt-dlp`
+  (Windows: `venv\Scripts\pip install -U yt-dlp`).
+
+Samples longer than **30 s are trimmed to the first 30 s** (the UI tells you). Anything under 2 s is rejected.
+
+### 2. Voice catalog
+Every sample is saved automatically as "Voice 1", "Voice 2", … in `data/voices/<id>/` (reference wav + `meta.json`
+with name, source, duration, date). Click a card to make it the **active voice**; use *Preview* (plays the stored sample),
+*Rename* (inline), *Delete* (asks to confirm). The active voice is used for **both** typed text and the live changer and is
+shown as "Active voice" in both tabs. Voices persist across restarts. (Generated results are not added to the catalog –
+it only holds cloned voices.)
+
+REST: `GET/POST /api/voices`, `PATCH/DELETE /api/voices/{id}`, `POST /api/voices/{id}/select`,
+`GET /api/voices/{id}/preview`. Ids are 12 hex characters only; names are sanitized.
+
+### 3. Typed text
+Pick the language, type up to 1000 characters, press *Generate*. Play it in the page or download the WAV.
+
+### 4. Live voice changer (near-live)
+Open the **Live voice changer** tab, press *Start live* and talk. It is **near-live, not instant**: audio is cut into
+phrases at short pauses, each phrase is converted to the active voice and played back, so expect ~2–4 s delay on a CPU
+(mic level meter and a latency readout are shown). Mic access works on `http://127.0.0.1` / `localhost` or https only.
+
+**Try a test clip.** Before going live, use *Record test* under the Live tab (up to 30 seconds). Then press
+*Play back in selected voice* to hear that recording converted with the same FreeVC model as live mode. Change the
+active voice and play again to compare, or *Play original* / *Save clip* the converted audio. The first conversion
+may download the ~0.9 GB model if you have not used live mode yet.
+
+**Headphones warning:** if the monitor plays through speakers your mic picks it up and you get a loud feedback squeal.
+Wear headphones, or switch the monitor off.
+
+**Outputs.** The same converted audio is sent at the same time to
+* the **Self-monitor (testing toggle)**: play the converted voice back to you so you can check how it sounds.
+  On/off switch, volume slider, output-device dropdown (default = this browser's output; or any device the app can see).
+  Wear headphones, or turn it off, to avoid feedback.
+* a **virtual microphone** output device (dropdown; likely virtual devices are auto-detected, status shows
+  "Virtual mic: CABLE Input - ready" or "not found, see setup").
+
+In **Discord → Voice & Video → Input Device** choose the virtual device's microphone side.
+
+#### Install Discord audio plugin (in the app)
+The Live tab has an **Install Discord audio plugin** button and a short status line that shows whether a virtual
+mic is already detected (`Virtual mic: … - ready` or `not found`).
+
+* **Windows** – the button downloads the official **VB-Audio Cable** pack from `download.vb-audio.com` and opens
+  `VBCABLE_Setup_x64.exe` (or the 32-bit setup) with a Windows security (UAC) prompt. The driver is **not**
+  installed silently; you approve the prompt and finish the official installer. A reboot may be needed before
+  the device appears. When `CABLE Input` is detected, the app selects it as the virtual-mic output automatically.
+  In Discord, set Input Device to **CABLE Output (VB-Audio Virtual Cable)**.
+  VB-Audio Cable is **donationware** — please support the author at https://vb-audio.com/Cable/.
+  This app never bundles the driver and will not report success unless it can see the device (or it will say plainly
+  that a reboot may be required).
+* **macOS** – the button runs `brew install blackhole-2ch` if Homebrew is installed; otherwise it shows the official
+  download link https://existential.audio/blackhole/. In Discord, set Input Device to **BlackHole 2ch**.
+* **Linux** – no extra plugin is downloaded. The button just reports whether the PulseAudio / PipeWire virtual mic
+  (`Voice_Clone_Mic`) is already set up. `./run.sh` can create it.
+
+#### Virtual microphone setup (manual, if you prefer)
+* **Windows** – install the free **VB-Audio Virtual Cable** (https://vb-audio.com/Cable/; separate driver, not bundled),
+  restart the app. App: *Virtual mic output* = `CABLE Input`. Discord: Input Device = `CABLE Output (VB-Audio Virtual Cable)`.
+* **macOS** – `brew install blackhole-2ch`, restart the app. App: `BlackHole 2ch`. Discord: Input Device = `BlackHole 2ch`.
+* **Linux (PulseAudio / PipeWire)** – `./run.sh` offers to create it. Manually:
+  `pactl load-module module-null-sink sink_name=voice_clone_mic sink_properties=device.description=Voice_Clone_Mic`
+  then (optional, makes a normal-looking mic) `pactl load-module module-remap-source master=voice_clone_mic.monitor source_name=voice_clone_mic_src source_properties=device.description=Voice_Clone_Mic_Input`.
+  App: `Voice_Clone_Mic`. Discord: Input Device = `Monitor of Voice_Clone_Mic` (or `Voice_Clone_Mic_Input`).
+
+Output devices are driven by `python-sounddevice` (Windows/macOS; PortAudio is bundled in the wheel). On Linux without
+PortAudio the app streams to PulseAudio/PipeWire with `pacat` instead. Env var `VCS_AUDIO_BACKEND=sounddevice|pulse|mock`
+forces a backend.
+
+## Tips for a good sample
+* 6–30 seconds of **one** person speaking, natural pace and tone, full sentences.
+* Quiet room, mic close, no music, echo, background chatter or other voices. Avoid clipping (too loud).
+* Speak in the style you want to hear (calm → calm). Re-record if the first clone sounds off; results vary by voice.
+
+
+## Updates
+The app can check a public GitHub repository for patches at start (in the background; if you are offline it
+just continues). The repo is **https://github.com/Smacker2/voice-clone-studio** (`update_config.json`; change
+the owner/name there if you fork). A `manifest.json` at the repo root lists the version, release notes, and
+the sha256 of each shippable file.
+
+On a newer version you see **Update X available** with the notes, **Update now** and **Later**. **Auto-install
+updates** (in the footer; **on by default**) applies the patch and restarts without waiting for a click, then
+shows what was installed. Apply downloads each changed file over HTTPS from `raw.githubusercontent.com` only
+(other hosts and redirects are refused), verifies sha256, backs up replaced files to `updates-backup/<old-version>/`,
+replaces them, and rolls back if anything fails. It never writes to `venv/`, `data/`, `models/`, `update_config.json`,
+or your saved voices. Allowed file types: `.py .js .css .html .png .ico .txt .md .bat .sh .vbs .json .spec .iss`.
+If `requirements.txt` changed, `pip install -r` runs inside the existing venv first. Use **Check for updates**
+in the footer any time; the current version is shown there.
+
+The packaged Windows installer / `PhantomVoices.exe` does not use this updater (it has no source tree to patch).
+
+### Publishing a release (maintainers)
+From this folder (the GitHub repo root is the project itself — do not commit `venv/`, `data/`, or `models/`):
+
+```
+python release.py --notes "What changed."
+```
+
+That bumps `version.txt` (patch by default; `--minor` / `--major` / `--set 1.2.0` / `--no-bump`) and writes
+`manifest.json`. Commit and push to `main`. First time, create the empty GitHub repo (public, so the app needs
+no token) and push this tree. `python release.py --owner NAME --repo REPO` updates `update_config.json`.
+
+## Windows desktop build (installer / portable)
+`app.spec`, `installer.iss`, `build.bat` and `.github/workflows/windows-build.yml` still match this desktop-window
+design. On a Windows machine (or the GitHub Actions `windows-latest` runner) they produce a **real installed
+application**: `PhantomVoices-Setup.exe` and a portable `PhantomVoices.exe`. That exe needs no Python — it is a
+**PyInstaller onedir** app (`launcher.py` starts the server and shows the UI in an Edge-WebView2 window, not a browser
+tab, falling back to the default browser only if the window cannot open), ffmpeg bundled, user data in
+`%APPDATA%\VoiceCloneStudio` (same folder as earlier versions, so existing voices are kept), models downloaded on first run (not inside the installer). The virtual cable driver is
+**not** bundled. This Linux build environment cannot compile or run-test the `.exe`.
+* On Windows: double-click **`build.bat`** (needs Python 3.10–3.12; installs Inno Setup via `winget install JRSoftware.InnoSetup` if you want the installer) →
+  `installer-out\PhantomVoices-Setup.exe` and `PhantomVoices-portable.zip`.
+* No Windows machine: push the project to GitHub and run the **"Build Windows installer"** workflow (Actions tab); download the
+  artifacts. (This build could not be run on the Linux machine the app was developed on, so it is untested.)
+
+## Project layout
+```
+server.py        FastAPI backend: catalog, upload/ffmpeg, YouTube, XTTS, live WebSocket (FreeVC), audio routing API
+audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
+discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
+launcher.py      native desktop window (WebView2 / pywebview) + server; used by run.bat and the Windows exe
+launch-hidden.vbs  no-console start used by the Desktop shortcut
+create-shortcut.bat  puts “Phantom Voices” on your Desktop
+static/          single-page UI (HTML/CSS/JS, no CDN, works offline) + AudioWorklet
+run.sh run.bat   one-command launchers      requirements.txt
+updater.py release.py version.txt update_config.json manifest.json
+app.spec installer.iss build.bat windows/    Windows packaging kit
+data/            created at runtime: voices/, outputs/, tmp/ (not in the zip).
+                 On the Windows exe, user data stays in %APPDATA%\VoiceCloneStudio
+```
+
+## Troubleshooting
+* **"ffmpeg not found"** – install it (see above) and restart. Windows: open a *new* terminal after installing.
+* **Mic blocked** – in the desktop window, allow the microphone if WebView2 prompts (localhost is auto-granted when possible). If you fell back to a browser, allow the microphone for http://127.0.0.1:7860 in the address bar.
+* **App opened in a browser tab** – the desktop window could not start. On Windows, run `run.bat` again after it installs pywebview and WebView2, or run `venv\Scripts\python -m pip install pywebview` yourself.
+* **YouTube download fails** – `pip install -U yt-dlp`, check your connection, or download the video yourself and use the Video tab.
+* **Change dependencies** – delete the `venv` folder and run the launcher again.
+* **Port busy** – set `PORT=7870` (`set PORT=7870` on Windows) before launching.

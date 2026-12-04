@@ -1,0 +1,1187 @@
+"""Phantom Voices - local voice cloning (Coqui XTTS-v2) + live voice changer (FreeVC) with a web UI."""
+import os
+os.environ.setdefault("COQUI_TOS_AGREED", "1")  # accept the XTTS (CPML) license non-interactively
+
+import asyncio
+import json
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+import hmac
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import audio_out
+import discord_plugin
+import updater
+
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_ROOT = Path(__file__).resolve().parent  # source tree (updates apply here, not in _MEIPASS)
+BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve()      # bundled read-only resources
+if os.environ.get("VCS_DATA"):
+    DATA = Path(os.environ["VCS_DATA"])
+elif FROZEN:  # installed Windows app: keep user data out of the install folder
+    DATA = Path(os.environ.get("APPDATA") or Path.home()) / "VoiceCloneStudio"
+else:
+    DATA = Path(__file__).parent.resolve() / "data"
+VOICES, OUTPUTS, TMP = DATA / "voices", DATA / "outputs", DATA / "tmp"
+for d in (VOICES, OUTPUTS, TMP):
+    d.mkdir(parents=True, exist_ok=True)
+if FROZEN:  # model files live in the user's data folder, downloaded on first run
+    os.environ.setdefault("HF_HOME", str(DATA / "models" / "hf"))
+    os.environ.setdefault("TTS_HOME", str(DATA / "models" / "tts"))
+# use a bundled ffmpeg (next to the exe) if there is one
+for _cand in (BASE / "bin", Path(sys.executable).parent / "bin", Path(sys.executable).parent):
+    if (_cand / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).exists():
+        os.environ["PATH"] = str(_cand) + os.pathsep + os.environ.get("PATH", "")
+        break
+
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "7860"))
+MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
+VC_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
+SAMPLE_RATE = 22050
+MAX_SAMPLE_SECONDS = 30
+MIN_SAMPLE_SECONDS = 2.0
+MAX_UPLOAD_MB = 500
+MAX_TEXT_CHARS = 1000
+MAX_YT_VIDEO_SECONDS = 3 * 3600
+YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"}
+
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".webm", ".weba", ".wma"}
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".avi"}
+LANGUAGES = {
+    "en": "English", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian",
+    "pt": "Portuguese", "pl": "Polish", "tr": "Turkish", "ru": "Russian", "nl": "Dutch",
+    "cs": "Czech", "ar": "Arabic", "zh-cn": "Chinese", "ja": "Japanese", "hu": "Hungarian",
+    "ko": "Korean", "hi": "Hindi",
+}
+FFMPEG_MISSING = (
+    "ffmpeg was not found on this computer. Install it and restart: "
+    "macOS `brew install ffmpeg`, Ubuntu/Debian `sudo apt install ffmpeg`, "
+    "Windows `winget install Gyan.FFmpeg` (or https://ffmpeg.org/download.html), "
+    "then make sure `ffmpeg` and `ffprobe` are on your PATH."
+)
+
+
+def ffmpeg_ok() -> bool:
+    return bool(shutil.which("ffmpeg")) and bool(shutil.which("ffprobe"))
+
+
+router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
+discord_plugin.set_router(router)
+
+# ------------------------------------------------------------------ model state
+state = {"status": "loading", "message": "Starting...", "device": None, "error": None, "generating": False}
+vc_state = {"status": "idle", "message": "Not loaded yet (loads the first time you use Live)", "error": None}
+_model = None
+_vc = None
+_vc_lock = threading.Lock()
+_gen_lock = threading.Lock()
+
+
+def _patch_torchaudio():
+    import torch
+    import torchaudio
+    import soundfile as sf
+
+    def _sf_load(path, *a, **k):  # torchaudio >= 2.9 needs torchcodec + ffmpeg libs; soundfile is enough for wavs
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        return torch.from_numpy(data.T.copy()), sr
+    torchaudio.load = _sf_load
+
+
+def _torch_device():
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_model():
+    global _model
+    try:
+        state.update(status="loading", message="Importing libraries...")
+        _patch_torchaudio()
+        from TTS.api import TTS
+        device = _torch_device()
+        state["device"] = device
+        hf = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub"
+        first = not any(hf.glob("models--coqui--XTTS-v2*"))
+        state["message"] = ("Downloading XTTS-v2 model (~1.9 GB, first run only)..." if first else "Loading XTTS-v2 model...")
+        _model = TTS(MODEL_NAME).to(device)
+        state.update(status="ready", message="Model ready", error=None)
+    except Exception as e:  # noqa: BLE001
+        state.update(status="error", message="Model failed to load", error=f"{type(e).__name__}: {e}")
+
+
+def ensure_vc():
+    """Load the FreeVC voice-conversion model on first use (~0.9 GB download the first time)."""
+    global _vc
+    with _vc_lock:
+        if _vc is not None:
+            return _vc
+        try:
+            vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...", error=None)
+            _patch_torchaudio()
+            from TTS.api import TTS
+            _vc = TTS(VC_MODEL_NAME).to(_torch_device())
+            vc_state.update(status="ready", message="Voice changer ready")
+        except Exception as e:  # noqa: BLE001
+            vc_state.update(status="error", message="Voice-conversion model failed to load", error=f"{type(e).__name__}: {e}")
+            raise
+        return _vc
+
+
+# ------------------------------------------------------------------ voice catalog
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+_cat_lock = threading.RLock()
+
+
+def valid_id(vid: str) -> str:
+    if not isinstance(vid, str) or not ID_RE.match(vid):
+        raise HTTPException(400, "Invalid voice id.")
+    return vid
+
+
+def clean_name(name: str) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f<>]", "", name or "")
+    name = re.sub(r"\s+", " ", name).strip()[:60]
+    if not name:
+        raise HTTPException(400, "Voice name cannot be empty.")
+    return name
+
+
+def _vdir(vid: str) -> Path:
+    return VOICES / valid_id(vid)
+
+
+def _read_meta(vid: str):
+    try:
+        return json.loads((VOICES / vid / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, obj):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def list_voices():
+    with _cat_lock:
+        out = []
+        for p in VOICES.iterdir():
+            if p.is_dir() and ID_RE.match(p.name) and (p / "ref.wav").exists():
+                m = _read_meta(p.name)
+                if m:
+                    out.append(m)
+        out.sort(key=lambda m: m.get("created", ""))
+        return out
+
+
+def get_active():
+    try:
+        vid = json.loads((VOICES / "active.json").read_text())["id"]
+        if ID_RE.match(vid) and (VOICES / vid / "ref.wav").exists():
+            return vid
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def set_active(vid):
+    with _cat_lock:
+        _write_json(VOICES / "active.json", {"id": vid})
+
+
+def _public(m):
+    return {**m, "url": f"/api/voices/{m['id']}/preview"}
+
+
+def create_voice(wav: Path, source: str, duration: float, source_duration: float, trimmed: bool,
+                 name=None, detail=None) -> dict:
+    with _cat_lock:
+        existing = list_voices()
+        if name:
+            name = clean_name(name)
+        else:
+            nums = [int(m.group(1)) for v in existing if (m := re.fullmatch(r"Voice (\d+)", v["name"]))]
+            name = f"Voice {max(nums, default=0) + 1}"
+        vid = uuid.uuid4().hex[:12]
+        d = VOICES / vid
+        d.mkdir(parents=True)
+        shutil.move(str(wav), str(d / "ref.wav"))
+        meta = {"id": vid, "name": name, "created": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                "source": source, "source_detail": detail, "duration": round(duration, 2),
+                "source_duration": round(source_duration, 2), "trimmed": trimmed}
+        _write_json(d / "meta.json", meta)
+        set_active(vid)
+        return meta
+
+
+def voice_ref(vid: str) -> Path:
+    p = _vdir(vid) / "ref.wav"
+    if not p.exists():
+        raise HTTPException(404, "Voice not found (it may have been deleted).")
+    return p
+
+
+# ------------------------------------------------------------------ audio helpers
+def probe(path: Path) -> dict:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+                        "-of", "json", str(path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ValueError("This file could not be read as audio/video. It may be corrupt or an unsupported format.")
+    info = json.loads(r.stdout or "{}")
+    kinds = [s.get("codec_type") for s in info.get("streams", [])]
+    try:
+        dur = float(info.get("format", {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return {"has_audio": "audio" in kinds, "has_video": "video" in kinds, "duration": dur}
+
+
+def wav_duration(path: Path) -> float:
+    import soundfile as sf
+    return float(sf.info(str(path)).duration)
+
+
+def cleanup_old(folder: Path, max_age=3600):
+    now = time.time()
+    for f in folder.glob("*"):
+        try:
+            if f.is_file() and now - f.stat().st_mtime > max_age:
+                f.unlink()
+        except OSError:
+            pass
+
+
+app = FastAPI(title="Phantom Voices")
+
+update_state = {
+    "checking": False, "busy": False, "available": None, "error": None,
+    "message": None, "dismissed": False,
+}
+_uvicorn_server = None
+_shutdown_token = None
+
+
+def _version_root() -> Path:
+    return BASE if FROZEN else APP_ROOT
+
+
+
+@app.get("/api/status")
+def status():
+    return {
+        **state, "vc": vc_state,
+        "ffmpeg": ffmpeg_ok(), "ffmpeg_message": None if ffmpeg_ok() else FFMPEG_MISSING,
+        "languages": LANGUAGES, "audio_exts": sorted(AUDIO_EXTS), "video_exts": sorted(VIDEO_EXTS),
+        "max_sample_seconds": MAX_SAMPLE_SECONDS, "youtube": yt_available(),
+        "max_text_chars": MAX_TEXT_CHARS, "active_voice": get_active(), "frozen": FROZEN,
+        "version": updater.read_version(_version_root()), "app_name": "Phantom Voices",
+    }
+
+
+# ------------------------------------------------------------------ sample -> voice
+@app.post("/api/sample")
+@app.post("/api/voices")
+async def upload_sample(file: UploadFile = File(...), kind: str = Form("audio"), name: str = Form("")):
+    """Accept an audio file/recording or a video file; normalize to mono 22.05 kHz wav and SAVE it as a catalog voice."""
+    if kind not in ("audio", "video"):
+        raise HTTPException(400, "kind must be 'audio' or 'video'.")
+    if not ffmpeg_ok():
+        raise HTTPException(500, FFMPEG_MISSING)
+    ext = Path(file.filename or "").suffix.lower()
+    allowed = VIDEO_EXTS if kind == "video" else AUDIO_EXTS
+    if ext not in allowed:
+        raise HTTPException(400, f"Unsupported {kind} file type '{ext or '(none)'}'. Allowed: {', '.join(sorted(allowed))}.")
+    cleanup_old(TMP)
+    sid = uuid.uuid4().hex[:12]
+    src = TMP / f"{sid}_src{ext}"
+    size = 0
+    with src.open("wb") as out:
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD_MB * 1024 * 1024:
+                out.close(); src.unlink(missing_ok=True)
+                raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
+            out.write(chunk)
+    try:
+        return await run_in_threadpool(_make_sample, sid, src, kind, 0, name or None, file.filename)
+    finally:
+        src.unlink(missing_ok=True)
+
+
+def _make_sample(sid: str, src: Path, kind: str, source_duration: float = 0, name=None, detail=None) -> dict:
+    try:
+        info = probe(src)
+        if source_duration:
+            info["duration"] = source_duration
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not info["has_audio"]:
+        if kind == "video" or info["has_video"]:
+            raise HTTPException(400, "This video has no audio track, so there is no voice to clone. Choose a video with speech in it.")
+        raise HTTPException(400, "No audio was found in this file.")
+    dest = TMP / f"{sid}.wav"
+    # cap at 30 s; for a chosen YouTube clip shorter than that, also stop at the clip length
+    limit = MAX_SAMPLE_SECONDS
+    if kind == "youtube" and source_duration and source_duration < MAX_SAMPLE_SECONDS:
+        limit = source_duration + 0.25
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-map", "0:a:0", "-t", str(limit),
+                        "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(dest)], capture_output=True, text=True)
+    if r.returncode != 0 or not dest.exists():
+        raise HTTPException(400, "Audio extraction failed: " + (r.stderr.strip().splitlines() or ["unknown ffmpeg error"])[-1])
+    dur = wav_duration(dest)
+    if dur < MIN_SAMPLE_SECONDS:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, f"The sample is only {dur:.1f} s long. Please provide at least {MIN_SAMPLE_SECONDS:.0f} s (6-30 s of clear speech works best).")
+    trimmed = info["duration"] > MAX_SAMPLE_SECONDS + 0.5
+    meta = create_voice(dest, kind, dur, info["duration"], trimmed, name, detail)
+    return {"sample_id": meta["id"], "voice": _public(meta), "duration": meta["duration"],
+            "source_duration": meta["source_duration"], "trimmed": trimmed, "kind": kind,
+            "extracted_from_video": kind == "video", "from_youtube": kind == "youtube",
+            "url": f"/api/voices/{meta['id']}/preview"}
+
+
+# ------------------------------------------------------------------ YouTube (audio only)
+def yt_available() -> bool:
+    try:
+        import yt_dlp  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def validate_youtube_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        raise ValueError("Paste a YouTube link first.")
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    try:
+        u = urlparse(url)
+    except ValueError:
+        raise ValueError("That does not look like a valid link.")
+    host = (u.hostname or "").lower()
+    if host not in YT_HOSTS:
+        raise ValueError("Only youtube.com and youtu.be links are supported.")
+    if host.endswith("youtu.be"):
+        ok = len(u.path.strip("/")) >= 6
+    else:
+        path = u.path.rstrip("/")
+        ok = (path == "/watch" and bool(parse_qs(u.query).get("v"))) or bool(re.match(r"^/(shorts|live|embed|v)/[\w-]{6,}$", path))
+    if not ok:
+        raise ValueError("That YouTube link does not point to a single video. Use a link like https://www.youtube.com/watch?v=... or https://youtu.be/...")
+    return url
+
+
+def parse_timestamp(value) -> float | None:
+    """Parse mm:ss, h:mm:ss, or a number of seconds. Empty / None -> None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Enter a time as mm:ss or h:mm:ss (for example 0:30 or 1:02:00).")
+    if isinstance(value, (int, float)):
+        if value < 0 or value != value or value == float("inf"):
+            raise ValueError("Times cannot be negative.")
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+:[0-5]?\d:[0-5]?\d(?:\.\d+)?", text):
+        h, m, sec = text.split(":")
+        return int(h) * 3600 + int(m) * 60 + float(sec)
+    if re.fullmatch(r"\d+:[0-5]?\d(?:\.\d+)?", text):
+        m, sec = text.split(":")
+        return int(m) * 60 + float(sec)
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    raise ValueError("Enter a time as mm:ss or h:mm:ss (for example 0:30 or 1:02:00).")
+
+
+def resolve_youtube_range(start_raw, end_raw, video_duration: float = 0, max_len: float = MAX_SAMPLE_SECONDS):
+    """Return (start, end, capped) in seconds for yt-dlp download_ranges. Start defaults to 0; the clip is capped at max_len."""
+    try:
+        start = parse_timestamp(start_raw)
+        end = parse_timestamp(end_raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if start is None:
+        start = 0.0
+    if start < 0:
+        raise HTTPException(400, "Start time cannot be negative.")
+    if end is not None and end <= start:
+        raise HTTPException(400, "End time must be after the start time.")
+    if video_duration and start >= video_duration:
+        raise HTTPException(400, "Start time is past the end of this video.")
+    requested_end = end if end is not None else start + max_len
+    if video_duration:
+        requested_end = min(requested_end, float(video_duration))
+    capped = requested_end - start > max_len + 0.05
+    end = start + min(max_len, requested_end - start)
+    if end <= start:
+        raise HTTPException(400, "That range leaves no audio to download. Try an earlier start time.")
+    return start, end, capped
+
+
+def _yt_error_message(e: Exception) -> str:
+    m = str(e).lower()
+    if "private video" in m or "video is private" in m:
+        return "This video is private, so it can't be downloaded."
+    if "confirm your age" in m or "age-restricted" in m or "age restricted" in m or "inappropriate for some users" in m:
+        return "This video is age-restricted and needs a signed-in account, so it can't be downloaded here."
+    if "members-only" in m or "members only" in m or "join this channel" in m:
+        return "This video is for channel members only."
+    if "in your country" in m or ("geo" in m and "block" in m):
+        return "This video is not available in your country."
+    if any(k in m for k in ("video unavailable", "is unavailable", "this video is not available", "has been removed",
+                            "account associated with this video has been terminated", "does not exist", "no longer available")):
+        return "This video is unavailable (removed, deleted or not public)."
+    if "sign in to confirm you" in m or "not a bot" in m:
+        return "YouTube asked for a sign-in / bot check, so the download was blocked. Try another video, or download it yourself and use the Video or Audio option."
+    if "live event will begin" in m or "premieres in" in m or "is live" in m:
+        return "Live streams and upcoming premieres can't be used. Pick a finished video."
+    if any(k in m for k in ("unable to download", "getaddrinfo", "name or service", "network is unreachable", "connection",
+                            "timed out", "temporary failure", "urlopen error", "resolve")):
+        return "Could not reach YouTube. Check your internet connection and try again."
+    if "unsupported url" in m:
+        return "That link is not a supported YouTube video."
+    return "The download failed: " + str(e).replace("ERROR: ", "").strip()[:300] + " (If this keeps happening, update yt-dlp: pip install -U yt-dlp)"
+
+
+def _download_youtube(url: str, dest_stem: Path, start_raw=None, end_raw=None):
+    if not yt_available():
+        raise HTTPException(500, "yt-dlp is not installed. Run: pip install -U yt-dlp")
+    import yt_dlp
+    from yt_dlp.utils import download_range_func
+    base = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20, "retries": 2}
+    try:
+        with yt_dlp.YoutubeDL({**base, "skip_download": True}) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            raise HTTPException(400, "Live streams and upcoming premieres can't be used. Pick a finished video.")
+        dur = info.get("duration") or 0
+        start, end, capped = resolve_youtube_range(start_raw, end_raw, dur)
+        # force_keyframes_at_cuts is required for a tight start/end; without it the clip often starts early
+        opts = {**base, "format": "bestaudio/best", "outtmpl": str(dest_stem) + ".%(ext)s",
+                "download_ranges": download_range_func(None, [(start, end)]), "force_keyframes_at_cuts": True}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, _yt_error_message(e))
+    files = [f for f in dest_stem.parent.glob(dest_stem.name + ".*") if f.is_file()]
+    if not files:
+        raise HTTPException(400, "The download finished but no audio file was produced.")
+    return files[0], float(end - start), info.get("title"), start, end, capped
+
+
+class UrlRequest(BaseModel):
+    url: str
+    name: str = ""
+    start: str | float | None = None
+    end: str | float | None = None
+
+
+_jobs: dict = {}
+
+
+def _run_url_job(job_id: str, url: str, sid: str, name, start_raw=None, end_raw=None):
+    job = _jobs[job_id]
+    try:
+        job["step"] = "downloading"
+        src, vid_dur, title, start, end, capped = _download_youtube(url, TMP / f"{sid}_src", start_raw, end_raw)
+        job["step"] = "extracting"
+        try:
+            result = _make_sample(sid, src, "youtube", vid_dur, name, url)
+            result["clip_start"] = round(start, 2)
+            result["clip_end"] = round(end, 2)
+            if capped:
+                result["trimmed"] = True
+                result["note"] = f"Only the first {int(MAX_SAMPLE_SECONDS)} s of the requested clip are used."
+            job["result"] = result
+        finally:
+            for f in TMP.glob(f"{sid}_src*"):
+                f.unlink(missing_ok=True)
+        job["step"] = "done"
+    except HTTPException as e:
+        job.update(step="error", error=e.detail)
+    except Exception as e:  # noqa: BLE001
+        job.update(step="error", error=f"Unexpected error: {type(e).__name__}: {e}")
+
+
+@app.post("/api/sample-url")
+async def sample_from_url(req: UrlRequest):
+    if not ffmpeg_ok():
+        raise HTTPException(500, FFMPEG_MISSING)
+    try:
+        url = validate_youtube_url(req.url)
+        # validate times now so a bad range fails immediately, before a job starts
+        resolve_youtube_range(req.start, req.end)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    cleanup_old(TMP)
+    for k in [k for k, j in _jobs.items() if time.time() - j["t"] > 3600]:
+        _jobs.pop(k, None)
+    sid, job_id = uuid.uuid4().hex[:12], uuid.uuid4().hex[:12]
+    _jobs[job_id] = {"step": "queued", "t": time.time(), "result": None, "error": None}
+    threading.Thread(target=_run_url_job, args=(job_id, url, sid, req.name or None, req.start, req.end), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/job/{job_id}")
+def job_status(job_id: str):
+    job = _jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Unknown job.")
+    return {"step": job["step"], "result": job["result"], "error": job["error"]}
+
+
+# ------------------------------------------------------------------ catalog REST
+class RenameReq(BaseModel):
+    name: str
+
+
+@app.get("/api/voices")
+def voices_list():
+    return {"voices": [_public(m) for m in list_voices()], "active": get_active()}
+
+
+@app.patch("/api/voices/{vid}")
+def voices_rename(vid: str, req: RenameReq):
+    with _cat_lock:
+        voice_ref(vid)
+        m = _read_meta(vid)
+        m["name"] = clean_name(req.name)
+        _write_json(_vdir(vid) / "meta.json", m)
+        return _public(m)
+
+
+@app.delete("/api/voices/{vid}")
+def voices_delete(vid: str):
+    with _cat_lock:
+        voice_ref(vid)
+        shutil.rmtree(_vdir(vid))
+        if get_active() is None:
+            rest = list_voices()
+            if rest:
+                set_active(rest[-1]["id"])
+            else:
+                (VOICES / "active.json").unlink(missing_ok=True)
+        return {"ok": True, "active": get_active()}
+
+
+@app.post("/api/voices/{vid}/select")
+def voices_select(vid: str):
+    voice_ref(vid)
+    set_active(vid)
+    return {"active": vid}
+
+
+@app.get("/api/voices/{vid}/preview")
+def voices_preview(vid: str):
+    return FileResponse(voice_ref(vid), media_type="audio/wav")
+
+
+@app.get("/api/sample/{name}")      # legacy URL, kept for compatibility
+def get_sample(name: str):
+    return FileResponse(voice_ref(Path(name).stem), media_type="audio/wav")
+
+
+# ------------------------------------------------------------------ text to speech
+class GenRequest(BaseModel):
+    text: str
+    language: str = "en"
+    voice_id: str = ""
+    sample_id: str = ""     # alias of voice_id (older clients)
+
+
+@app.post("/api/generate")
+async def generate(req: GenRequest):
+    if state["status"] != "ready" or _model is None:
+        raise HTTPException(503, "The model is not ready yet: " + (state.get("error") or state["message"]))
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(400, "Type some text to speak.")
+    if len(text) > MAX_TEXT_CHARS:
+        raise HTTPException(400, f"Text is too long ({len(text)} chars). Limit is {MAX_TEXT_CHARS}.")
+    if req.language not in LANGUAGES:
+        raise HTTPException(400, "Unsupported language.")
+    vid = req.voice_id or req.sample_id or get_active()
+    if not vid:
+        raise HTTPException(400, "No active voice. Add a voice sample first.")
+    sample = voice_ref(vid)
+    if not _gen_lock.acquire(blocking=False):
+        raise HTTPException(409, "Another generation is already running. Please wait for it to finish.")
+    try:
+        state["generating"] = True
+        cleanup_old(OUTPUTS)
+        out = OUTPUTS / f"{uuid.uuid4().hex[:12]}.wav"
+        t0 = time.time()
+        await run_in_threadpool(lambda: _model.tts_to_file(text=text, speaker_wav=str(sample), language=req.language, file_path=str(out)))
+        return {"url": f"/api/output/{out.name}", "duration": round(wav_duration(out), 2),
+                "seconds_taken": round(time.time() - t0, 1), "voice_id": vid}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"Generation failed: {type(e).__name__}: {e}")
+    finally:
+        state["generating"] = False
+        _gen_lock.release()
+
+
+@app.get("/api/output/{name}")
+def get_output(name: str, download: int = 0):
+    p = OUTPUTS / Path(name).name
+    if not p.exists():
+        raise HTTPException(404, "Output not found.")
+    return FileResponse(p, media_type="audio/wav", filename="cloned-voice.wav" if download else None)
+
+
+# ------------------------------------------------------------------ audio output routing
+class AudioCfg(BaseModel):
+    monitor_enabled: bool | None = None
+    monitor_device: str | None = None
+    monitor_volume: float | None = None
+    virtual_device: str | None = None
+
+
+@app.get("/api/audio")
+def audio_status():
+    return router.status()
+
+
+@app.post("/api/audio")
+def audio_configure(cfg: AudioCfg):
+    router.configure(**cfg.model_dump())
+    return router.status()
+
+
+@app.post("/api/audio/test-tone")
+def audio_test_tone():
+    return {"delivered": router.test_tone()}
+
+
+@app.get("/api/discord-plugin")
+def discord_plugin_status():
+    """OS-specific Discord virtual-mic plugin status (detection + install instructions)."""
+    return discord_plugin.status()
+
+
+@app.post("/api/discord-plugin/install")
+def discord_plugin_install():
+    """Start the OS-specific install (Windows: official VB-Audio installer + UAC; macOS: brew; Linux: detect only)."""
+    return discord_plugin.start_install()
+
+
+@app.get("/api/discord-plugin/job")
+def discord_plugin_job():
+    return discord_plugin.job_public()
+
+
+
+# ------------------------------------------------------------------ live voice changer
+LIVE_IN_SR = 16000
+FRAME = 480            # 30 ms @ 16 kHz
+SILENCE_END_MS = 450   # pause that ends a phrase
+MIN_SPEECH_MS = 250
+MAX_PHRASE_S = 8.0
+PREROLL_FRAMES = 7
+
+
+class PhraseSegmenter:
+    """Energy-gate VAD: splits a continuous 16 kHz stream into phrases at pauses."""
+    def __init__(self):
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.noise = 0.004
+        self.in_speech = False
+        self.voiced_run = 0
+        self.silence_frames = 0
+        self.phrase = []
+        self.preroll = []
+        self.voiced_frames = 0
+        self.last_voiced_ts = 0.0
+
+    def threshold(self):
+        return max(0.012, self.noise * 3.5)
+
+    def feed(self, x: np.ndarray):
+        """Returns (list of finished phrases as float32 arrays with their end timestamps, current level 0..1)."""
+        self.buf = np.concatenate([self.buf, x])
+        done, level = [], 0.0
+        while len(self.buf) >= FRAME:
+            fr, self.buf = self.buf[:FRAME], self.buf[FRAME:]
+            rms = float(np.sqrt(np.mean(fr * fr)))
+            level = max(level, rms)
+            voiced = rms > self.threshold()
+            if not voiced and not self.in_speech:
+                self.noise = 0.98 * self.noise + 0.02 * rms
+            if not self.in_speech:
+                self.preroll = (self.preroll + [fr])[-PREROLL_FRAMES:]
+                self.voiced_run = self.voiced_run + 1 if voiced else 0
+                if self.voiced_run >= 3:
+                    self.in_speech, self.phrase = True, list(self.preroll)
+                    self.voiced_frames, self.silence_frames, self.preroll = self.voiced_run, 0, []
+                    self.last_voiced_ts = time.time()
+            else:
+                self.phrase.append(fr)
+                if voiced:
+                    self.voiced_frames += 1; self.silence_frames = 0; self.last_voiced_ts = time.time()
+                else:
+                    self.silence_frames += 1
+                too_long = len(self.phrase) * FRAME / LIVE_IN_SR >= MAX_PHRASE_S
+                if self.silence_frames * FRAME * 1000 / LIVE_IN_SR >= SILENCE_END_MS or too_long:
+                    if self.voiced_frames * FRAME * 1000 / LIVE_IN_SR >= MIN_SPEECH_MS:
+                        done.append((np.concatenate(self.phrase), self.last_voiced_ts))
+                    self.in_speech, self.phrase, self.voiced_run, self.voiced_frames = False, [], 0, 0
+        return done, min(1.0, level * 6)
+
+
+def convert_phrase(audio16k: np.ndarray, target_wav: Path):
+    """FreeVC: speech in the user's own voice -> same words in the target (cloned) voice. Returns (int16 array, sr)."""
+    import soundfile as sf
+    vc = ensure_vc()
+    src = TMP / f"live_{uuid.uuid4().hex[:8]}.wav"
+    try:
+        sf.write(str(src), audio16k, LIVE_IN_SR, subtype="PCM_16")
+        out = vc.voice_conversion(source_wav=str(src), target_wav=str(target_wav))
+    finally:
+        src.unlink(missing_ok=True)
+    out = np.asarray(out, dtype=np.float32).squeeze()
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
+    if peak > 1.0:
+        out = out / peak
+    sr = int(getattr(getattr(vc, "synthesizer", None), "output_sample_rate", 0) or 24000)
+    return (out * 32767).astype(np.int16), sr
+
+
+# ------------------------------------------------------------------ live test clip (record, then play back in the selected voice)
+TEST_DIR = TMP / "live-tests"
+TEST_DIR.mkdir(parents=True, exist_ok=True)
+MIN_TEST_SECONDS = 1.0
+MAX_TEST_SECONDS = 30
+
+
+def _test_dir(rid: str) -> Path:
+    return TEST_DIR / valid_id(rid)
+
+
+def _load_mono(path: Path, target_sr: int = LIVE_IN_SR) -> np.ndarray:
+    import soundfile as sf
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    y = data.mean(axis=1)
+    if sr != target_sr and len(y) > 1:
+        n_out = int(round(len(y) * target_sr / sr))
+        y = np.interp(np.linspace(0, len(y) - 1, n_out), np.arange(len(y)), y).astype(np.float32)
+    return y.astype(np.float32)
+
+
+@app.post("/api/live-test")
+async def live_test_upload(file: UploadFile = File(...)):
+    """Accept a browser recording (webm/ogg/m4a/wav), transcode to 16 kHz mono wav, cache it for reconversion."""
+    if not ffmpeg_ok():
+        raise HTTPException(500, FFMPEG_MISSING)
+    cleanup_old(TEST_DIR, max_age=6 * 3600)
+    for stale in TEST_DIR.iterdir():
+        # cleanup_old only deletes files; also drop old recording folders
+        try:
+            if stale.is_dir() and time.time() - stale.stat().st_mtime > 6 * 3600:
+                shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            pass
+    rid = uuid.uuid4().hex[:12]
+    ext = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
+    if ext not in AUDIO_EXTS | {".webm", ".weba", ".ogg", ".oga", ".m4a", ".mp4", ".wav"}:
+        ext = ".webm"
+    raw = TMP / f"test_{rid}_src{ext}"
+    try:
+        with raw.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+        dest_dir = TEST_DIR / rid
+        dest_dir.mkdir(parents=True)
+        dest = dest_dir / "original.wav"
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(raw), "-vn", "-map", "0:a:0",
+             "-t", str(MAX_TEST_SECONDS), "-ac", "1", "-ar", str(LIVE_IN_SR),
+             "-c:a", "pcm_s16le", str(dest)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0 or not dest.exists():
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise HTTPException(400, "Could not read that recording. Please try again, or use a different browser.")
+        dur = wav_duration(dest)
+        if dur < MIN_TEST_SECONDS:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise HTTPException(400, f"That recording is only {dur:.1f} s. Record at least a second of speech.")
+        (dest_dir / "meta.json").write_text(json.dumps({"id": rid, "duration": round(dur, 2), "created": time.time()}), encoding="utf-8")
+        return {"recording_id": rid, "duration": round(dur, 2), "url": f"/api/live-test/{rid}/original"}
+    finally:
+        raw.unlink(missing_ok=True)
+
+
+class TestConvertReq(BaseModel):
+    voice_id: str = ""
+
+
+@app.post("/api/live-test/{rid}/convert")
+async def live_test_convert(rid: str, req: TestConvertReq):
+    """Convert a cached test recording with the selected catalog voice (FreeVC, same as live mode)."""
+    d = _test_dir(rid)
+    src = d / "original.wav"
+    if not src.exists():
+        raise HTTPException(404, "Test recording not found (it may have expired). Please record again.")
+    if vc_state.get("status") == "error":
+        raise HTTPException(503, "The voice-conversion model failed to load: " + (vc_state.get("error") or "unknown error"))
+    vid = req.voice_id or get_active()
+    if not vid:
+        raise HTTPException(400, "No voice is selected. Add or select a voice in Your voices, then play the test back.")
+    target = voice_ref(vid)
+    # let the UI know if this is the first (slow) load
+    if _vc is None and vc_state.get("status") != "ready":
+        vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...")
+    audio = _load_mono(src)
+    t0 = time.time()
+    try:
+        pcm, sr = await run_in_threadpool(convert_phrase, audio, target)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"Conversion failed: {type(e).__name__}: {e}")
+    out = d / f"converted-{valid_id(vid)}.wav"
+    import soundfile as sf
+    sf.write(str(out), pcm, sr, subtype="PCM_16")
+    meta = _read_meta(vid) or {}
+    return {
+        "url": f"/api/live-test/{rid}/converted/{vid}",
+        "duration": round(len(pcm) / sr, 2),
+        "seconds_taken": round(time.time() - t0, 1),
+        "voice_id": vid,
+        "voice_name": meta.get("name") or vid,
+    }
+
+
+@app.get("/api/live-test/{rid}/original")
+def live_test_original(rid: str):
+    p = _test_dir(rid) / "original.wav"
+    if not p.exists():
+        raise HTTPException(404, "Test recording not found. Please record again.")
+    return FileResponse(p, media_type="audio/wav")
+
+
+@app.get("/api/live-test/{rid}/converted/{vid}")
+def live_test_converted(rid: str, vid: str, download: int = 0):
+    p = _test_dir(rid) / f"converted-{valid_id(vid)}.wav"
+    if not p.exists():
+        raise HTTPException(404, "Converted clip not found. Press Play back in selected voice first.")
+    return FileResponse(p, media_type="audio/wav", filename="cloned-test.wav" if download else None)
+
+
+@app.websocket("/ws/live")
+async def ws_live(ws: WebSocket):
+    """Client sends: JSON {"type":"start","voice_id":...} then binary int16 LE mono 16 kHz frames.
+    Server replies: JSON status/phrase messages, each phrase followed by a binary int16 LE chunk (sr in the JSON)."""
+    await ws.accept()
+    seg = PhraseSegmenter()
+    q: asyncio.Queue = asyncio.Queue()
+    voice_ref_path = None
+    seq = 0
+
+    async def worker():
+        nonlocal seq
+        while True:
+            item = await q.get()
+            if item is None:
+                return
+            audio, t_end = item
+            seq += 1
+            t_conv = time.time()
+            try:
+                pcm, sr = await run_in_threadpool(convert_phrase, audio, voice_ref_path)
+            except Exception as e:  # noqa: BLE001
+                await ws.send_json({"type": "error", "message": f"Conversion failed: {type(e).__name__}: {e}"})
+                continue
+            conv_ms = (time.time() - t_conv) * 1000
+            delivered = router.play(pcm, sr, chunk_id=seq)
+            latency_ms = (time.time() - t_end) * 1000 + SILENCE_END_MS * 0  # time since the last voiced audio arrived
+            await ws.send_json({"type": "phrase", "seq": seq, "convert_ms": round(conv_ms), "latency_ms": round(latency_ms),
+                                "input_s": round(len(audio) / LIVE_IN_SR, 2), "output_s": round(len(pcm) / sr, 2),
+                                "sr": sr, "delivered": delivered, "bytes": int(pcm.nbytes)})
+            await ws.send_bytes(pcm.tobytes())
+
+    task = None
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("text") is not None:
+                data = json.loads(msg["text"])
+                if data.get("type") == "start":
+                    vid = data.get("voice_id") or get_active()
+                    if not vid:
+                        await ws.send_json({"type": "error", "message": "No active voice. Add or select a voice first."}); continue
+                    try:
+                        voice_ref_path = voice_ref(vid)
+                    except HTTPException as e:
+                        await ws.send_json({"type": "error", "message": e.detail}); continue
+                    await ws.send_json({"type": "status", "message": vc_state["message"] if vc_state["status"] != "ready" else "Voice changer ready", "state": "loading"})
+                    try:
+                        await run_in_threadpool(ensure_vc)
+                    except Exception as e:  # noqa: BLE001
+                        await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
+                    task = asyncio.create_task(worker())
+                    await ws.send_json({"type": "ready", "voice_id": vid, "backend": router.backend,
+                                        "mode": "Live (voice conversion, near-live, phrase by phrase)"})
+                elif data.get("type") == "voice":      # switch voice mid-session
+                    try:
+                        voice_ref_path = voice_ref(data.get("voice_id"))
+                        await ws.send_json({"type": "voice", "voice_id": data["voice_id"]})
+                    except HTTPException as e:
+                        await ws.send_json({"type": "error", "message": e.detail})
+            elif msg.get("bytes") is not None and task is not None:
+                x = np.frombuffer(msg["bytes"], dtype="<i2").astype(np.float32) / 32768.0
+                phrases, level = seg.feed(x)
+                await ws.send_json({"type": "level", "level": round(level, 3), "speaking": seg.in_speech})
+                for p in phrases:
+                    await q.put(p)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if task:
+            await q.put(None)
+            try:
+                await asyncio.wait_for(task, timeout=0.5)
+            except Exception:  # noqa: BLE001
+                task.cancel()
+
+
+
+# ------------------------------------------------------------------ version, updates, stale-server shutdown
+@app.get("/api/version")
+def api_version():
+    return {"version": updater.read_version(_version_root()), "name": "Phantom Voices"}
+
+
+def _client_is_local(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+def _tokens_match(got: str | None, expected: str | None) -> bool:
+    if not got or not expected:
+        return False
+    a, b = str(got).encode("utf-8"), str(expected).encode("utf-8")
+    if len(a) != len(b):
+        return False
+    return hmac.compare_digest(a, b)
+
+
+@app.post("/api/shutdown")
+async def api_shutdown(request: Request, x_shutdown_token: str | None = Header(default=None, alias="X-Shutdown-Token")):
+    """Stop this process. Localhost + token from the data dir only (used by a newer launcher)."""
+    if not _client_is_local(request):
+        raise HTTPException(403, "Shutdown is only allowed from this computer.")
+    token = x_shutdown_token
+    if not token:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                token = body.get("token")
+        except Exception:  # noqa: BLE001
+            token = None
+    expected = _shutdown_token or updater.read_shutdown_token(DATA)
+    if not _tokens_match(token, expected):
+        raise HTTPException(403, "Invalid shutdown token.")
+    updater.request_process_exit(_uvicorn_server, delay=0.2)
+    return {"ok": True, "message": "Shutting down."}
+
+
+@app.get("/api/update/status")
+def update_status():
+    return {
+        "version": updater.read_version(_version_root()),
+        "auto_install": updater.read_settings(DATA)["auto_install"],
+        "configured": (not FROZEN) and updater.is_configured(_version_root()),
+        "frozen": FROZEN,
+        "checking": update_state["checking"],
+        "busy": update_state["busy"],
+        "available": update_state["available"],
+        "error": update_state["error"],
+        "message": update_state["message"],
+        "last": updater.read_last_update(DATA),
+    }
+
+
+class UpdateSettingsReq(BaseModel):
+    auto_install: bool
+
+
+@app.post("/api/update/settings")
+def post_update_settings(req: UpdateSettingsReq):
+    updater.write_settings(DATA, req.auto_install)
+    return updater.read_settings(DATA)
+
+
+@app.post("/api/update/check")
+def post_update_check():
+    if FROZEN:
+        return {
+            "ok": True, "configured": False, "current": updater.read_version(_version_root()),
+            "available": None,
+            "error": "This installed copy does not use GitHub auto-updates. Download a new installer when one is published.",
+        }
+    update_state["checking"] = True
+    try:
+        result = updater.check_for_update(_version_root(), silent=False)
+        update_state["available"] = result.get("available")
+        update_state["error"] = result.get("error")
+        return {
+            "ok": result.get("ok", True),
+            "configured": result.get("configured"),
+            "current": result.get("current"),
+            "available": result.get("available"),
+            "error": result.get("error"),
+            "files": [e.get("path") for e in (result.get("files") or [])],
+        }
+    finally:
+        update_state["checking"] = False
+
+
+@app.post("/api/update/later")
+def post_update_later():
+    update_state["available"] = None
+    update_state["dismissed"] = True
+    return {"ok": True}
+
+
+@app.post("/api/update/dismiss-last")
+def post_dismiss_last():
+    updater.clear_last_update(DATA)
+    return {"ok": True}
+
+
+@app.post("/api/update/apply")
+def post_update_apply():
+    if FROZEN:
+        raise HTTPException(400, "This installed copy cannot apply source updates.")
+    if update_state["busy"]:
+        raise HTTPException(409, "An update is already being applied.")
+    update_state["busy"] = True
+    update_state["error"] = None
+    update_state["message"] = "Installing update…"
+    try:
+        result = updater.check_for_update(_version_root(), silent=False)
+        if not result.get("available"):
+            update_state["busy"] = False
+            update_state["message"] = None
+            raise HTTPException(400, result.get("error") or "No update is available.")
+        applied = updater.apply_update(
+            _version_root(), result.get("manifest"),
+            pip_python=sys.executable, data=DATA, restart=False,
+        )
+        if not applied.get("ok"):
+            update_state["error"] = applied.get("error")
+            update_state["busy"] = False
+            update_state["message"] = None
+            raise HTTPException(500, applied.get("error") or "Update failed.")
+        update_state["message"] = "Restarting…"
+        updater.schedule_relaunch(_version_root(), sys.executable)
+        updater.request_process_exit(_uvicorn_server, delay=0.6)
+        return {
+            "ok": True, "restarting": True,
+            "from": applied["from"], "to": applied["to"],
+            "files": applied["files"], "notes": applied.get("notes") or "",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        update_state["busy"] = False
+        update_state["message"] = None
+        update_state["error"] = f"{type(e).__name__}: {e}"
+        raise HTTPException(500, update_state["error"]) from e
+
+
+def _bg_update_check():
+    """Launch-time check: never block startup, fail silently when offline."""
+    time.sleep(2.5)
+    if FROZEN or update_state.get("dismissed"):
+        return
+    try:
+        result = updater.check_for_update(_version_root(), silent=True)
+        if update_state.get("dismissed"):
+            return
+        update_state["available"] = result.get("available")
+        if not result.get("available"):
+            return
+        if not updater.read_settings(DATA)["auto_install"]:
+            return
+        if update_state["busy"]:
+            return
+        update_state["busy"] = True
+        update_state["message"] = f"Installing update {result['available']['version']}…"
+        applied = updater.apply_update(
+            _version_root(), result.get("manifest"),
+            pip_python=sys.executable, data=DATA, restart=False,
+        )
+        if applied.get("ok"):
+            update_state["message"] = "Restarting…"
+            updater.schedule_relaunch(_version_root(), sys.executable)
+            updater.request_process_exit(_uvicorn_server, delay=0.6)
+        else:
+            update_state["error"] = applied.get("error")
+            update_state["busy"] = False
+            update_state["message"] = None
+            update_state["available"] = result.get("available")
+    except Exception:  # noqa: BLE001
+        update_state["busy"] = False
+        update_state["message"] = None
+
+
+app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
+
+
+def _open_browser():
+    time.sleep(1.5)
+    try:
+        webbrowser.open(f"http://{HOST}:{PORT}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def serve(open_browser=True, block=True):
+    import uvicorn
+    if not ffmpeg_ok():
+        print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
+    threading.Thread(target=load_model, daemon=True).start()
+    if open_browser and os.environ.get("NO_BROWSER") != "1":
+        threading.Thread(target=_open_browser, daemon=True).start()
+    print(f"Phantom Voices on http://{HOST}:{PORT}")
+    global _uvicorn_server, _shutdown_token
+    _shutdown_token = updater.write_shutdown_token(DATA)
+    cfg = uvicorn.Config(app, host=HOST, port=PORT, log_level="warning")
+    server = uvicorn.Server(cfg)
+    _uvicorn_server = server
+    if not FROZEN and os.environ.get("VCS_SKIP_UPDATE") != "1":
+        threading.Thread(target=_bg_update_check, daemon=True, name="pv-update").start()
+    if block:
+        server.run()
+    return server
+
+
+if __name__ == "__main__":
+    serve()
