@@ -206,6 +206,40 @@ Downloads folder or a folder you choose, then offers *Download* and *Show in fol
 longer reported as "Stitched". A file counts as gated when most of its pauses longer than 0.3 s contain digital
 silence. Those gaps are then treated as pauses inside one take.
 
+**Training queue, Library and window frame (1.4.2).**
+* **Training queue.** In *Train this voice* there are now two buttons: **Start training now** and **Add to queue**.
+  Queued voices train one at a time (training needs the whole GPU); the next one starts by itself when the one before
+  it finishes, fails, is cancelled or is interrupted, so a failed job never blocks the queue. The **Training queue**
+  panel (under *Your voices*) shows each job (voice, length, status: queued / running / done / failed / cancelled /
+  interrupted, progress and time left for the running one) and lets you reorder (up / down), remove queued jobs, cancel
+  the running job, queue a failed / cancelled job again and **Clear finished**. **Queue all voices that aren't
+  trained** lists them for confirmation first. The queue is saved in `data/training/queue.json`: after a restart a job
+  that was running shows as *interrupted* with **Resume** / **Start again**, and queued jobs start by themselves again
+  when **Auto-run queue after restart** is on (default). **Pause queue while Live is open** (default on) makes the next
+  job wait while a Live session is open; a job that is already running is never stopped. Each job keeps the length and
+  the list of training audio from when it was queued; if the voice was deleted or its audio is missing when its turn
+  comes, it is marked *failed* with the reason and the queue moves on. Live and test clips still use FreeVC while a job
+  trains, and nothing is unloaded from memory during a job.
+* **Library.** A longer file used as a voice sample (upload, recording, video or a YouTube range of more than 30 s)
+  is no longer thrown away after the 30 s cut: the full original is stored as a mono 22.05 kHz WAV in
+  `data/library/<voice-name>/` (up to 1 hour per file) with a record in `data/library/index.json` (original file name,
+  kind, link, length, date, size, the window used as the sample, a note). The voice's sample record points at it and
+  **training uses the stored original automatically** (15 minutes of audio per training run at most; identical audio
+  added twice counts once). Clips added with **+ Add clips** are filed in the same Library, linked to the voice, each
+  with a *Use in training* checkbox, and **Pick from Library...** adds stored audio from any voice. The **Library**
+  panel (under *Your voices*) lists everything grouped by voice with length, date, source and size, a play / stop
+  button, rename, a note, **Use this window as the sample** (re-cut the 30 s sample from a start time you choose; the
+  old sample is kept as `ref.previous.wav`), move to another voice, export and delete, and shows the disk used. Deleting
+  a voice asks whether to delete its Library files too (otherwise they stay and can be moved to another voice).
+  Voices made before 1.4.2 keep working: their sample is shown as its own item and old extra clips are moved into the
+  Library on first start. `data/` is never touched by updates.
+* **Window frame.** The desktop window now has a themed title bar (icon, name, version, minimize / maximize / close,
+  double-click to maximize), an accent border and resizable edges. Frameless windows are fragile, so **Settings >
+  Custom window frame** (on by default, Windows desktop app only) switches back to the standard frame (applied the next
+  time you start the app); the app also falls back by itself if the custom frame fails to start, and on Windows 11 it
+  colours the standard frame (dark title bar, accent border) through DwmSetWindowAttribute. Cards, buttons, tabs,
+  scrollbars and keyboard focus rings were polished too.
+
 **Memory (1.4.1).** Before 1.4.1 the app loaded the text-to-speech model (XTTS-v2) at start-up and kept it, which
 cost around 1 GB or more of RAM even when idle. Now the models load only when you use them and are freed again after
 a quiet spell:
@@ -322,6 +356,9 @@ model_host.py    starts, talks to and stops those model processes (lazy start, i
 memory_manager.py  "Free memory when idle" settings, idle reaper, Live guard, RAM / GPU memory readouts
 pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
 voice_trainer.py Train this voice: dataset prep, background job (state, resume, cancel), trained-model selection
+train_queue.py   Training queue: one job at a time, auto-start, persistence in data/training/queue.json
+library.py       Library of stored sources and clips (data/library/), linked to voices, migration of older data
+windowframe.py   custom title bar support: settings, js_api, DWM colouring, safe fallback to the native frame
 seedvc_train.py  Seed-VC fine-tune process (runs in data/engines/seed-vc-venv; fp16 + GradScaler, checkpoints)
 exporter.py      Export voice for Chatterbox (zip: ref.wav, README, voice.json, optional Seed-VC model)
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)

@@ -11,6 +11,22 @@
 </head>
 <body>
 <div class="bg"></div>
+<div class="titlebar" id="titlebar" hidden>
+  <div class="tb-drag pywebview-drag-region" id="tbDrag" title="Double-click to maximize">
+    <img class="tb-icon" src="icon.png" width="18" height="18" alt="">
+    <span class="tb-name">Phantom Voices</span><span class="tb-ver" id="tbVer"></span>
+  </div>
+  <div class="tb-btns">
+    <button type="button" class="tb-btn" id="tbMin" aria-label="Minimize" title="Minimize"><svg viewBox="0 0 10 10" width="10" height="10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2" fill="none"/></svg></button>
+    <button type="button" class="tb-btn" id="tbMax" aria-label="Maximize" title="Maximize"><svg viewBox="0 0 10 10" width="10" height="10"><rect x="1.5" y="1.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.2" fill="none"/></svg></button>
+    <button type="button" class="tb-btn tb-close" id="tbClose" aria-label="Close" title="Close"><svg viewBox="0 0 10 10" width="10" height="10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2" fill="none"/></svg></button>
+  </div>
+</div>
+<div class="edges" id="edges" hidden>
+  <i class="edge e-n" data-edge="n"></i><i class="edge e-s" data-edge="s"></i><i class="edge e-w" data-edge="w"></i><i class="edge e-e" data-edge="e"></i>
+  <i class="edge e-nw" data-edge="nw"></i><i class="edge e-ne" data-edge="ne"></i><i class="edge e-sw" data-edge="sw"></i><i class="edge e-se" data-edge="se"></i>
+</div>
+<div class="frame-border" id="frameBorder" hidden></div>
 <main class="wrap">
   <header class="top">
     <div class="brand">
@@ -125,6 +141,39 @@
     </div>
     <div class="voices" id="voices"></div>
     <p class="muted" id="voicesEmpty">No saved voices yet — add a sample above and it will appear here as “Voice 1”.</p>
+
+    <details class="subpanel" id="queuePanel">
+      <summary>🎓 Training queue <span class="qchip" id="queueBadge" hidden></span></summary>
+      <div class="sub-body">
+        <p class="muted small">Line up voices to train one after another (one at a time, since training needs the whole GPU). Use <b>Add to queue</b> in a voice's Train dialog.</p>
+        <p class="note warn" id="qWait" hidden></p>
+        <div id="qManual" class="note info" hidden></div>
+        <ul class="qlist" id="qList"></ul>
+        <p class="muted small" id="qEmpty">Nothing in the queue.</p>
+        <div class="vc-row">
+          <button type="button" class="btn small" id="qAll">Queue all voices that aren't trained…</button>
+          <button type="button" class="btn small" id="qPause">Pause queue</button>
+          <button type="button" class="btn small ghost" id="qClear">Clear finished</button>
+        </div>
+        <div class="q-settings">
+          <label class="ex-opt"><input type="checkbox" id="qAutoRun" checked> Auto-run queue after restart</label>
+          <label class="ex-opt"><input type="checkbox" id="qPauseLive" checked> Pause queue while Live is open <span class="muted small">(a running job is never stopped; the next one waits)</span></label>
+        </div>
+        <p class="note error" id="qError" hidden></p>
+      </div>
+    </details>
+
+    <details class="subpanel" id="libPanel">
+      <summary>📁 Library <span class="qchip" id="libBadge" hidden></span></summary>
+      <div class="sub-body">
+        <p class="muted small">Every long recording, YouTube clip and training clip is kept here, linked to its voice. The 30 s voice sample is cut from the stored original, and training uses the stored original automatically.</p>
+        <p class="small" id="libUsage"></p>
+        <div id="libList" class="liblist"></div>
+        <p class="muted small" id="libEmpty">Nothing stored yet. Add a longer sample (over 30 s) or training clips and they will appear here.</p>
+        <p class="note error" id="libError" hidden></p>
+        <p class="muted small" id="libFolder"></p>
+      </div>
+    </details>
   </section>
 
   <section class="card">
@@ -260,6 +309,10 @@
           </div>
           <p class="muted small" id="tierNote"></p>
         </div>
+        <div class="device-box" id="windowBox">
+          <label class="ex-opt"><input type="checkbox" id="winFrameToggle" checked> Custom window frame</label>
+          <p class="muted small" id="winFrameNote">A themed title bar and border. Turn it off to use the standard Windows frame. Takes effect the next time you start the app (desktop app on Windows only).</p>
+        </div>
         <div class="device-box memory-box" id="memoryBox">
           <div class="vc-row">
             <b>Memory</b>
@@ -383,6 +436,7 @@
     <form method="dialog">
       <h3 id="confirmTitle">Delete voice?</h3>
       <p id="confirmText"></p>
+      <label class="ex-opt" id="confirmLibRow" hidden><input type="checkbox" id="confirmLib"> <span id="confirmLibText"></span></label>
       <div class="dlg-actions"><button class="btn" value="cancel">Cancel</button><button class="btn danger" value="ok" id="confirmOk">Delete</button></div>
     </form>
   </dialog>
@@ -394,6 +448,7 @@
     <div id="trData" class="tr-data"></div>
     <div class="vc-row">
       <label class="btn small" for="trClipInput">+ Add clips</label>
+      <button type="button" class="btn small" id="trPick">Pick from Library…</button>
       <input type="file" id="trClipInput" accept="audio/*,video/*,.wav,.mp3,.m4a,.ogg,.flac,.opus,.webm,.mp4" multiple hidden>
       <span class="muted small" id="trClipMsg">More clean speech of the same character (no music) = a closer match. 1-10 minutes in total works best.</span>
     </div>
@@ -406,13 +461,31 @@
       <p id="trStatus" class="small"></p>
     </div>
     <div class="note error" id="trError" hidden></div>
+    <div class="note info" id="trQueued" hidden><span id="trQueuedText"></span> <button type="button" class="btn small" id="trUnqueue">Remove from queue</button></div>
     <div id="trModel" class="tr-model"></div>
     <div class="dlg-actions">
       <button type="button" class="btn ghost" id="trDiscard" hidden>Discard progress</button>
       <button type="button" class="btn danger" id="trCancel" hidden>Cancel training</button>
-      <button type="button" class="btn primary" id="trStart">Start training</button>
+      <button type="button" class="btn" id="trQueue" title="Train this voice later, after the jobs already in the queue">Add to queue</button>
+      <button type="button" class="btn primary" id="trStart">Start training now</button>
       <button type="button" class="btn" id="trClose">Close</button>
     </div>
+  </dialog>
+
+  <dialog id="libPickDlg" class="train-dlg">
+    <h3>Pick from Library</h3>
+    <p class="muted small">Add stored audio as extra training clips for <b id="lpName"></b>. The original stays where it is.</p>
+    <div id="lpList" class="liblist"></div>
+    <p class="muted small" id="lpEmpty" hidden>No other stored audio to pick from.</p>
+    <div class="dlg-actions"><button type="button" class="btn" id="lpClose">Close</button></div>
+  </dialog>
+
+  <dialog id="queueAllDlg">
+    <h3>Queue all voices that aren't trained?</h3>
+    <p class="muted small">These voices will be added to the training queue, in this order. Each takes about 5-20 minutes on your GPU.</p>
+    <ul id="qaList" class="qa-list"></ul>
+    <div class="vc-row"><b>Length</b><select id="qaPreset"></select></div>
+    <div class="dlg-actions"><button type="button" class="btn" id="qaCancel">Cancel</button><button type="button" class="btn primary" id="qaOk">Add to queue</button></div>
   </dialog>
 
   <dialog id="exportDlg">

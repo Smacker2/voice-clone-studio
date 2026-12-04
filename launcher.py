@@ -214,6 +214,10 @@ def _tk_running_window(url, on_quit):
     root.mainloop()
 
 
+def _plat() -> str:
+    return sys.platform
+
+
 def open_desktop_window(url: str) -> bool:
     """Open a native window pointed at the local server. Returns False if that is not possible."""
     try:
@@ -221,13 +225,18 @@ def open_desktop_window(url: str) -> bool:
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
             "pywebview is not installed. Run:  venv\\Scripts\\python -m pip install pywebview"
-            if sys.platform.startswith("win")
+            if _plat().startswith("win")
             else "pywebview is not installed. Run:  venv/bin/pip install pywebview"
         ) from e
 
-    if sys.platform.startswith("win"):
+    if _plat().startswith("win"):
         _patch_webview2_mic_permission()
 
+    import windowframe
+    data = updater.data_dir(ROOT)
+    custom, why_not = windowframe.choose_frame(data, _plat(), webview)
+    if why_not:
+        print("Window frame:", why_not)
     kw = dict(title="Phantom Voices", url=url, width=1180, height=920,
               min_size=(820, 600), text_select=True, confirm_close=False,
               background_color="#0e1018")
@@ -235,28 +244,64 @@ def open_desktop_window(url: str) -> bool:
     icon = ROOT / "assets" / "icon.ico"
     if not icon.exists():
         icon = ROOT / "static" / "favicon.ico"
-    import inspect
-
-    def _supported(fn, wanted: dict) -> dict:
-        # Different pywebview versions accept different options; pass only the ones this one knows.
-        try:
-            params = inspect.signature(fn).parameters
-            if any(p.kind == p.VAR_KEYWORD for p in params.values()):
-                return wanted
-            return {k: v for k, v in wanted.items() if k in params}
-        except Exception:  # noqa: BLE001
-            return wanted
-
-    webview.create_window(**_supported(webview.create_window, kw))
+    supported = windowframe.supported_kwargs
     start_kw = dict(private_mode=False, storage_path=str(_storage_dir()))
-    if sys.platform.startswith("win"):
+    if _plat().startswith("win"):
         start_kw["gui"] = "edgechromium"
     elif icon.exists():
         start_kw["icon"] = str(icon)
-    try:
-        webview.start(**_supported(webview.start, start_kw))
-    except TypeError:
-        webview.start()
+
+    def run(use_custom: bool) -> bool:
+        """Create the window and run the GUI loop. Returns True once the page loaded."""
+        loaded = threading.Event()
+        k = dict(kw)
+        api = None
+        if use_custom:
+            api = windowframe.WindowApi()
+            k.update(windowframe.frameless_kwargs())
+            k["js_api"] = api
+            k["url"] = url + ("&" if "?" in url else "?") + "shell=custom"
+            windowframe.save_settings(data, {"pending": time.time()})   # cleared when the page loads; see choose_frame
+        win = webview.create_window(**supported(webview.create_window, k))
+        try:
+            if api is not None:
+                api.attach(win)
+            def on_loaded(*_a):
+                loaded.set()
+                if use_custom:
+                    windowframe.save_settings(data, {"pending": None})
+            win.events.loaded += on_loaded
+        except Exception:  # noqa: BLE001
+            loaded.set()
+            if use_custom:
+                windowframe.save_settings(data, {"pending": None})
+        windowframe.STATE.update(mode="custom" if use_custom else "native",
+                                 note=None if use_custom else why_not)
+        if _plat().startswith("win"):
+            windowframe.apply_dwm_later("Phantom Voices")
+        t0 = time.time()
+        try:
+            webview.start(**supported(webview.start, start_kw))
+        except TypeError:
+            webview.start()
+        except Exception:  # noqa: BLE001
+            if use_custom and not loaded.is_set():
+                raise
+            raise
+        return loaded.is_set() or (time.time() - t0) > 8
+
+    if custom:
+        try:
+            if not run(True):
+                raise RuntimeError("the window closed before the page loaded")
+            return True
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            why = f"The custom window frame could not start ({type(e).__name__}: {e}), so the standard frame is used."
+            print("Window frame:", why)
+            windowframe.save_settings(data, {"custom_frame": False, "pending": None, "fallback_reason": why})
+            why_not = why
+    run(False)
     return True
 
 

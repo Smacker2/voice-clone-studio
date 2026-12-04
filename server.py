@@ -34,6 +34,9 @@ import memory_manager as mm
 import model_host
 import seedvc_engine
 import voice_trainer as trainer
+import library as library_mod
+import train_queue
+import windowframe
 import updater
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -63,6 +66,8 @@ MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 VC_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
 SAMPLE_RATE = 22050
 MAX_SAMPLE_SECONDS = 30
+LIB_MAX_SECONDS = 3600          # the longest stored source (1 hour of audio is about 160 MB as a 22.05 kHz mono WAV)
+YT_RANGE_MAX_SECONDS = 15 * 60  # an explicit YouTube range longer than 30 s is stored in full, up to 15 minutes
 MIN_SAMPLE_SECONDS = 2.0
 MAX_UPLOAD_MB = 500
 MAX_TEXT_CHARS = 1000
@@ -92,7 +97,8 @@ def ffmpeg_ok() -> bool:
 router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
 discord_plugin.set_router(router)
 ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT))
-TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES)
+LIB = library_mod.Library(DATA)      # 1.4.2: every long source and training clip is filed here, linked to its voice
+TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES, library=LIB)
 atexit.register(lambda: ENGINES.worker.stop())
 if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment with
     ENGINES.installer.state.update(status="unsupported", error="Seed-VC needs the folder version of the app (run.bat).",
@@ -104,6 +110,8 @@ if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment w
 # and VRAM. The packaged .exe has no separate Python, so there they stay in-process and are freed with gc.
 MEMSET = mm.MemorySettings(DATA / "memory-settings.json")
 ACTIVITY = mm.Activity()
+QUEUE = train_queue.TrainingQueue(DATA, TRAINER, live_active=lambda: ACTIVITY.live_active())
+atexit.register(QUEUE.stop)
 XTTS = model_host.ModelProc("xtts", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
 VC = model_host.ModelProc("vc", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
 atexit.register(XTTS.stop)
@@ -243,7 +251,7 @@ def _public(m):
 
 
 def create_voice(wav: Path, source: str, duration: float, source_duration: float, trimmed: bool,
-                 name=None, detail=None) -> dict:
+                 name=None, detail=None, full: Path | None = None, lib_extra: dict | None = None) -> dict:
     with _cat_lock:
         existing = list_voices()
         if name:
@@ -260,6 +268,21 @@ def create_voice(wav: Path, source: str, duration: float, source_duration: float
                 "source_duration": round(source_duration, 2), "trimmed": trimmed}
         _write_json(d / "meta.json", meta)
         set_active(vid)
+        # 1.4.2: a longer file that the 30 s cap trimmed is kept in full in the Library and linked to this voice
+        try:
+            if full is not None and Path(full).exists():
+                x = lib_extra or {}
+                it, _ = LIB.add_file(Path(full), voice=vid, voice_name=name, role="source", kind=x.get("kind") or source,
+                                     original=x.get("original") or "", url=x.get("url"), name=x.get("name"),
+                                     window={"start": 0.0, "end": round(duration, 2)}, train=True, dedupe=False,
+                                     extra={"offset": x.get("offset")} if x.get("offset") is not None else None)
+                meta["source_item"] = it["id"]
+                meta["source_window"] = {"start": 0.0, "end": round(duration, 2)}
+                _write_json(d / "meta.json", meta)
+            else:
+                LIB.add_external_sample(vid, name, d / "ref.wav", meta)
+        except Exception as e:  # noqa: BLE001
+            print("Library: could not file the sample:", e)
         return meta
 
 
@@ -371,7 +394,21 @@ async def upload_sample(file: UploadFile = File(...), kind: str = Form("audio"),
         src.unlink(missing_ok=True)
 
 
-def _make_sample(sid: str, src: Path, kind: str, source_duration: float = 0, name=None, detail=None) -> dict:
+def _convert_full(src: Path, sid: str) -> Path | None:
+    """The whole file as mono 22.05 kHz WAV (up to LIB_MAX_SECONDS) for the Library. None if it can't be made."""
+    dest = TMP / f"{sid}_full.wav"
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-map", "0:a:0", "-t", str(LIB_MAX_SECONDS),
+                            "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(dest)], capture_output=True, text=True)
+    except OSError:
+        return None
+    if r.returncode != 0 or not dest.exists():
+        dest.unlink(missing_ok=True)
+        return None
+    return dest
+
+
+def _make_sample(sid: str, src: Path, kind: str, source_duration: float = 0, name=None, detail=None, lib_extra=None) -> dict:
     try:
         info = probe(src)
         if source_duration:
@@ -396,8 +433,21 @@ def _make_sample(sid: str, src: Path, kind: str, source_duration: float = 0, nam
         dest.unlink(missing_ok=True)
         raise HTTPException(400, f"The sample is only {dur:.1f} s long. Please provide at least {MIN_SAMPLE_SECONDS:.0f} s (6-30 s of clear speech works best).")
     trimmed = info["duration"] > MAX_SAMPLE_SECONDS + 0.5
-    meta = create_voice(dest, kind, dur, info["duration"], trimmed, name, detail)
-    return {"sample_id": meta["id"], "voice": _public(meta), "duration": meta["duration"],
+    full = _convert_full(src, sid) if trimmed else None
+    x = dict(lib_extra or {})
+    if "kind" not in x:
+        stem = Path(detail or "").stem.lower() if kind == "audio" else ""
+        x["kind"] = "recording" if stem.startswith("recording") else ("upload" if kind == "audio" else kind)
+    x.setdefault("original", detail if kind != "youtube" else "")
+    if kind == "youtube":
+        x.setdefault("url", detail)
+    x.setdefault("name", x.get("original") or ("YouTube clip" if kind == "youtube" else "Original recording"))
+    try:
+        meta = create_voice(dest, kind, dur, info["duration"], trimmed, name, detail, full=full, lib_extra=x)
+    finally:
+        if full is not None:
+            full.unlink(missing_ok=True)
+    return {"sample_id": meta["id"], "voice": _public(meta), "duration": meta["duration"], "library_item": meta.get("source_item"),
             "source_duration": meta["source_duration"], "trimmed": trimmed, "kind": kind,
             "extracted_from_video": kind == "video", "from_youtube": kind == "youtube",
             "url": f"/api/voices/{meta['id']}/preview"}
@@ -484,6 +534,11 @@ def resolve_youtube_range(start_raw, end_raw, video_duration: float = 0, max_len
     return start, end, capped
 
 
+def fmt_len(sec: float) -> str:
+    sec = int(round(sec))
+    return f"{sec // 60}:{sec % 60:02d}" if sec >= 60 else f"{sec} s"
+
+
 def _yt_error_message(e: Exception) -> str:
     m = str(e).lower()
     if "private video" in m or "video is private" in m:
@@ -521,7 +576,11 @@ def _download_youtube(url: str, dest_stem: Path, start_raw=None, end_raw=None):
         if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
             raise HTTPException(400, "Live streams and upcoming premieres can't be used. Pick a finished video.")
         dur = info.get("duration") or 0
-        start, end, capped = resolve_youtube_range(start_raw, end_raw, dur)
+        # an explicit end time longer than 30 s is downloaded in full (up to 15 min) and kept in the Library;
+        # the first 30 s become the sample. Without an end time only 30 s are fetched, as before.
+        has_end = parse_timestamp(end_raw) is not None if str(end_raw if end_raw is not None else "").strip() else False
+        start, end, capped = resolve_youtube_range(start_raw, end_raw, dur,
+                                                   max_len=YT_RANGE_MAX_SECONDS if has_end else MAX_SAMPLE_SECONDS)
         # force_keyframes_at_cuts is required for a tight start/end; without it the clip often starts early
         opts = {**base, "format": "bestaudio/best", "outtmpl": str(dest_stem) + ".%(ext)s",
                 "download_ranges": download_range_func(None, [(start, end)]), "force_keyframes_at_cuts": True}
@@ -554,10 +613,16 @@ def _run_url_job(job_id: str, url: str, sid: str, name, start_raw=None, end_raw=
         src, vid_dur, title, start, end, capped = _download_youtube(url, TMP / f"{sid}_src", start_raw, end_raw)
         job["step"] = "extracting"
         try:
-            result = _make_sample(sid, src, "youtube", vid_dur, name, url)
+            result = _make_sample(sid, src, "youtube", vid_dur, name, url,
+                                  lib_extra={"kind": "youtube", "url": url, "name": title or "YouTube clip", "original": title or "",
+                                             "offset": round(start, 2)})
             result["clip_start"] = round(start, 2)
             result["clip_end"] = round(end, 2)
-            if capped:
+            if result.get("library_item"):
+                result["trimmed"] = True
+                result["note"] = (f"The first {int(MAX_SAMPLE_SECONDS)} s is the voice sample. The whole {fmt_len(end - start)} clip is saved "
+                                  "in the Library and used for training.")
+            elif capped:
                 result["trimmed"] = True
                 result["note"] = f"Only the first {int(MAX_SAMPLE_SECONDS)} s of the requested clip are used."
             job["result"] = result
@@ -629,15 +694,29 @@ def voices_rename(vid: str, req: RenameReq):
         m = _read_meta(vid)
         m["name"] = clean_name(req.name)
         _write_json(_vdir(vid) / "meta.json", m)
+        try:
+            LIB.voice_slug(vid, m["name"])   # keep the library's display name in step (its folder name stays)
+        except Exception:  # noqa: BLE001
+            pass
         return _public(m)
 
 
 @app.delete("/api/voices/{vid}")
-def voices_delete(vid: str):
+def voices_delete(vid: str, delete_library: bool = False):
+    """Delete a voice. Its stored library files (the full source and training clips) are kept unless delete_library
+    is true; kept items stay in the Library under 'deleted voices' and can be moved to another voice."""
     with _cat_lock:
         voice_ref(vid)
         try:
-            TRAINER.forget(vid)  # its training clips and trained model go with it
+            QUEUE.on_voice_deleted(vid)
+            TRAINER.forget(vid)  # its training working files and trained model go with it
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if delete_library:
+                LIB.delete_voice_items(vid)
+            else:
+                LIB.drop_external(vid)
         except Exception:  # noqa: BLE001
             pass
         shutil.rmtree(_vdir(vid))
@@ -1240,7 +1319,7 @@ def _seedvc_busy() -> str | None:
         return "it is converting right now"
     if ACTIVITY.live_active():
         return "Live is running"
-    if TRAINER.busy():
+    if TRAINER.busy() or QUEUE.busy():
         return "a voice is training"
     return None
 
@@ -1494,12 +1573,19 @@ def training_summary():
 @app.get("/api/voices/{vid}/training")
 def training_get(vid: str):
     voice_ref(vid)
-    return {**TRAINER.public(vid), **TRAINER.summary()}
+    j = QUEUE._active_for(vid)
+    pos = None
+    if j and j["status"] == "queued":
+        pos = [x["id"] for x in QUEUE._jobs if x["status"] == "queued"].index(j["id"]) + 1
+    return {**TRAINER.public(vid), **TRAINER.summary(), "queued": ({"id": j["id"], "status": j["status"], "position": pos} if j else None),
+            "queue_size": sum(1 for x in QUEUE._jobs if x["status"] in ("queued", "running"))}
 
 
 @app.post("/api/voices/{vid}/training/start")
 def training_start(vid: str, req: TrainStartReq):
     voice_ref(vid)
+    if QUEUE._active_for(vid):
+        raise HTTPException(409, "This voice is already in the training queue. Remove it from the queue first, or wait for its turn.")
     try:
         TRAINER.start(vid, req.preset, resume=req.resume)
     except ValueError as e:
@@ -1594,6 +1680,344 @@ def trained_delete(vid: str):
     if not TRAINER.delete_model(vid):
         raise HTTPException(404, "This voice has no trained model.")
     return training_get(vid)
+
+
+# ------------------------------------------------------------------ 1.4.2: training queue
+class QueueAddReq(BaseModel):
+    voice: str
+    preset: str = trainer.DEFAULT_PRESET
+    resume: bool = False
+
+
+class QueueAllReq(BaseModel):
+    preset: str = trainer.DEFAULT_PRESET
+    voices: list[str] | None = None
+
+
+class QueueMoveReq(BaseModel):
+    direction: str
+
+
+class QueueRequeueReq(BaseModel):
+    resume: bool | None = None
+
+
+class QueueSettingsReq(BaseModel):
+    auto_run: bool | None = None
+    pause_when_live: bool | None = None
+
+
+def _queue_view() -> dict:
+    return QUEUE.public()
+
+
+@app.get("/api/training/queue")
+def queue_get():
+    return _queue_view()
+
+
+@app.get("/api/training/queue/untrained")
+def queue_untrained():
+    """The voices 'Queue all voices that aren't trained' would add (for the confirmation)."""
+    return {"voices": QUEUE.untrained_voices([m["id"] for m in list_voices()])}
+
+
+@app.post("/api/training/queue/add")
+def queue_add(req: QueueAddReq):
+    voice_ref(req.voice)
+    try:
+        QUEUE.add(req.voice, req.preset, resume=req.resume)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409 if "already" in str(e) else 400, str(e))
+    return _queue_view()
+
+
+@app.post("/api/training/queue/add-untrained")
+def queue_add_untrained(req: QueueAllReq):
+    ids = [m["id"] for m in list_voices()]
+    if req.voices is not None:
+        ids = [v for v in ids if v in set(req.voices)]
+    try:
+        res = QUEUE.add_untrained(ids, req.preset)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**_queue_view(), "added": len(res["added"]), "skipped": res["skipped"]}
+
+
+@app.post("/api/training/queue/{jid}/move")
+def queue_move(jid: str, req: QueueMoveReq):
+    try:
+        moved = QUEUE.move(jid, req.direction)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if QUEUE._job(jid) is None:
+        raise HTTPException(404, "That job is not in the queue.")
+    return {**_queue_view(), "moved": moved}
+
+
+@app.post("/api/training/queue/{jid}/cancel")
+def queue_cancel(jid: str):
+    if QUEUE.cancel(jid) is None:
+        raise HTTPException(404, "That job is not in the queue.")
+    return _queue_view()
+
+
+@app.post("/api/training/queue/{jid}/requeue")
+def queue_requeue(jid: str, req: QueueRequeueReq):
+    try:
+        j = QUEUE.requeue(jid, req.resume)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    if j is None:
+        raise HTTPException(404, "That job is not in the queue.")
+    return _queue_view()
+
+
+@app.delete("/api/training/queue/{jid}")
+def queue_remove(jid: str):
+    try:
+        if not QUEUE.remove(jid):
+            raise HTTPException(404, "That job is not in the queue.")
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return _queue_view()
+
+
+@app.post("/api/training/queue/clear-finished")
+def queue_clear_finished():
+    n = QUEUE.clear_finished()
+    return {**_queue_view(), "cleared": n}
+
+
+@app.post("/api/training/queue/settings")
+def queue_settings(req: QueueSettingsReq):
+    try:
+        QUEUE.update_settings(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return _queue_view()
+
+
+@app.post("/api/training/queue/pause")
+def queue_pause():
+    QUEUE.pause()
+    return _queue_view()
+
+
+@app.post("/api/training/queue/resume")
+def queue_resume():
+    QUEUE.resume()
+    return _queue_view()
+
+
+# ------------------------------------------------------------------ 1.4.2: Library (stored sources and clips, per voice)
+class LibPatchReq(BaseModel):
+    name: str | None = None
+    note: str | None = None
+    train: bool | None = None
+
+
+class LibMoveReq(BaseModel):
+    voice: str
+
+
+class LibWindowReq(BaseModel):
+    start: float = 0.0
+
+
+class ClipFromLibReq(BaseModel):
+    item_id: str
+
+
+class AudioTrainReq(BaseModel):
+    train: bool
+
+
+def _lib_item_view(it: dict, voices: dict[str, dict], queued: dict[str, int]) -> dict:
+    out = LIB._public(it)
+    v = voices.get(it["voice"])
+    out.pop("sha1", None)
+    out["voice_name"] = v["name"] if v else (LIB.voice_name(it["voice"]) or "Deleted voice")
+    out["voice_exists"] = v is not None
+    out["current_sample"] = bool(it.get("external"))
+    out["linked_sample"] = bool(v and v.get("source_item") == it["id"])
+    out["in_queue"] = queued.get(it["id"], 0)
+    out["url"] = it.get("url")
+    return out
+
+
+@app.get("/api/library")
+def library_list():
+    voices = {m["id"]: m for m in list_voices()}
+    queued: dict[str, int] = {}
+    for j in QUEUE._jobs:
+        if j["status"] in ("queued", "running"):
+            for e in j.get("plan") or []:
+                queued[e.get("id")] = queued.get(e.get("id"), 0) + 1
+    items = [_lib_item_view(i, voices, queued) for i in LIB.items()]
+    usage = LIB.usage()
+    return {"items": items, "voices": [{"id": m["id"], "name": m["name"], "source_item": m.get("source_item")} for m in voices.values()],
+            "usage": usage, "folder": str(LIB.root), "sample_seconds": MAX_SAMPLE_SECONDS}
+
+
+def _lib_item(iid: str) -> dict:
+    it = LIB.get(iid) if isinstance(iid, str) and iid.isalnum() else None
+    if not it:
+        raise HTTPException(404, "That library item was not found.")
+    return it
+
+
+@app.patch("/api/library/{iid}")
+def library_patch(iid: str, req: LibPatchReq):
+    it = _lib_item(iid)
+    if req.name is not None and not req.name.strip():
+        raise HTTPException(400, "The name cannot be empty.")
+    LIB.update(iid, name=req.name, note=req.note, train=req.train if it.get("role") != "sample" else None)
+    return library_list()
+
+
+@app.get("/api/library/{iid}/audio")
+def library_audio(iid: str):
+    it = _lib_item(iid)
+    p = LIB.abs_path(it)
+    if not p.is_file():
+        raise HTTPException(404, "The audio file for this item is missing.")
+    return FileResponse(p, media_type="audio/wav")
+
+
+@app.post("/api/library/{iid}/move")
+def library_move(iid: str, req: LibMoveReq):
+    it = _lib_item(iid)
+    meta = _read_meta(valid_id(req.voice))
+    if not meta or not (VOICES / req.voice / "ref.wav").exists():
+        raise HTTPException(404, "That voice was not found.")
+    try:
+        old = _read_meta(it["voice"]) if it.get("voice") else None
+        LIB.move(iid, req.voice, meta["name"])
+        if old and old.get("source_item") == iid:      # it is no longer the source behind the old voice's sample
+            old.pop("source_item", None); old.pop("source_window", None)
+            _write_json(VOICES / it["voice"] / "meta.json", old)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return library_list()
+
+
+@app.post("/api/library/{iid}/use-window")
+def library_use_window(iid: str, req: LibWindowReq):
+    """Re-cut the voice's 30 s sample from a chosen start time of the stored file. The old sample is kept once as
+    ref.previous.wav next to it."""
+    import soundfile as sf
+    it = _lib_item(iid)
+    vid = it["voice"]
+    if it.get("external"):
+        raise HTTPException(400, "This is already the voice's own sample.")
+    if not (VOICES / vid / "ref.wav").exists():
+        raise HTTPException(404, "This item's voice no longer exists. Move the item to another voice first.")
+    if TRAINER.busy() == vid or QUEUE.busy() == vid:
+        raise HTTPException(409, "This voice is training. Wait for it to finish or cancel it first.")
+    if not LIB.abs_path(it).is_file():
+        raise HTTPException(404, "The audio file for this item is missing.")
+    try:
+        y, sr, s, e = LIB.cut_window(iid, req.start, MAX_SAMPLE_SECONDS)
+    except Exception as ex:  # noqa: BLE001
+        raise HTTPException(400, f"Could not read that part of the file: {ex}")
+    if e - s < MIN_SAMPLE_SECONDS:
+        raise HTTPException(400, f"That window is only {e - s:.1f} s long. Choose an earlier start time.")
+    d = VOICES / vid
+    tmp = d / "ref.new.wav"
+    sf.write(str(tmp), y, sr, subtype="PCM_16")
+    with _cat_lock:
+        try:
+            shutil.copy2(d / "ref.wav", d / "ref.previous.wav")
+        except OSError:
+            pass
+        os.replace(tmp, d / "ref.wav")
+        for f in ("ref_prepared.wav", "ref_prepared.json"):
+            (d / f).unlink(missing_ok=True)
+        m = _read_meta(vid) or {"id": vid}
+        m.update({"duration": round(e - s, 2), "source_item": iid, "source_window": {"start": round(s, 2), "end": round(e, 2)},
+                  "source_duration": round(float(it.get("duration") or 0), 2),
+                  "trimmed": float(it.get("duration") or 0) > MAX_SAMPLE_SECONDS + 0.5})
+        _write_json(d / "meta.json", m)
+    for other in LIB.items(voice=vid):
+        if other["id"] != iid and other.get("role") == "source" and other.get("window"):
+            LIB.update(other["id"], window=None)
+    LIB.update(iid, window={"start": round(s, 2), "end": round(e, 2)})
+    return {**library_list(), "start": round(s, 2), "end": round(e, 2)}
+
+
+@app.post("/api/library/{iid}/export")
+def library_export(iid: str):
+    it = _lib_item(iid)
+    p = LIB.abs_path(it)
+    if not p.is_file():
+        raise HTTPException(404, "The audio file for this item is missing.")
+    folder = default_export_folder()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"PhantomVoices-{library_mod.safe_filename(LIB.voice_name(it['voice']) or 'voice')}-{library_mod.safe_filename(it.get('name') or 'clip')}-{stamp}.wav"
+    out = folder / name
+    try:
+        shutil.copy2(p, out)
+    except OSError as e:
+        raise HTTPException(500, f"Could not write the export: {e}")
+    EXPORTS[name] = out
+    return {"name": name, "path": str(out), "folder": str(folder), "size": out.stat().st_size}
+
+
+@app.delete("/api/library/{iid}")
+def library_delete(iid: str):
+    it = _lib_item(iid)
+    if it.get("external"):
+        raise HTTPException(400, "This is the voice's current sample, so it can't be deleted here. Delete the voice if you want it gone.")
+    vid = it["voice"]
+    m = _read_meta(vid) if (VOICES / vid).exists() else None
+    LIB.delete(iid)
+    if m and m.get("source_item") == iid:     # the voice's own 30 s sample stays; only the link to the full source goes
+        m.pop("source_item", None); m.pop("source_window", None)
+        _write_json(VOICES / vid / "meta.json", m)
+    return library_list()
+
+
+@app.post("/api/voices/{vid}/training/clips/from-library")
+def training_clip_from_library(vid: str, req: ClipFromLibReq):
+    """'Pick from the Library': add an existing library item as extra training audio for this voice."""
+    voice_ref(vid)
+    try:
+        clip = TRAINER.add_library_clip(vid, req.item_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"clip": clip, **training_get(vid)}
+
+
+@app.post("/api/voices/{vid}/training/audio/{cid}")
+def training_audio_toggle(vid: str, cid: str, req: AudioTrainReq):
+    """Include or leave out one stored clip (or the linked source) in this voice's training."""
+    voice_ref(vid)
+    if not TRAINER.set_clip_train(vid, cid, req.train):
+        raise HTTPException(404, "That clip was not found.")
+    return training_get(vid)
+
+
+# ------------------------------------------------------------------ 1.4.2: window frame
+class WindowReq(BaseModel):
+    custom_frame: bool
+
+
+@app.get("/api/window")
+def window_get():
+    return windowframe.public(DATA)
+
+
+@app.post("/api/window")
+def window_set(req: WindowReq):
+    windowframe.save_settings(DATA, {"custom_frame": bool(req.custom_frame), "pending": None})
+    return {**windowframe.public(DATA), "restart_needed": True}
 
 
 @app.get("/api/engine/log")
@@ -1808,6 +2232,7 @@ def serve(open_browser=True, block=True):
     if not MEMSET.get()["free_when_idle"]:    # old behaviour: load XTTS at startup and keep it
         threading.Thread(target=_load_model_bg, daemon=True, name="pv-xtts-load").start()
     REAPER.start()
+    QUEUE.start()
     threading.Thread(target=_engine_bg_detect, daemon=True, name="pv-gpu-detect").start()
     if open_browser and os.environ.get("NO_BROWSER") != "1":
         threading.Thread(target=_open_browser, daemon=True).start()
@@ -1823,6 +2248,11 @@ def serve(open_browser=True, block=True):
         server.run()
     return server
 
+
+try:    # 1.4.2: voices made before the Library existed keep working; their sample / clips are filed on first start
+    LIB.migrate(list_voices(), VOICES, TRAINER.root)
+except Exception as _e:  # noqa: BLE001
+    print("Library migration skipped:", _e)
 
 if __name__ == "__main__":
     serve()

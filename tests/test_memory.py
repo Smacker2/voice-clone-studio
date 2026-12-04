@@ -446,7 +446,7 @@ def test_release():
     ok("release: server.py has no top-level torch/TTS import", not any(l.startswith(("import torch", "from TTS", "import TTS", "import librosa")) for l in src.splitlines()))
     spec = (ROOT / "app.spec").read_text()
     ok("release: PyInstaller spec lists the new modules", all(m in spec for m in ("tts_worker", "model_host", "memory_manager")))
-    ok("release: version is 1.4.1", (ROOT / "version.txt").read_text().strip() == "1.4.1")
+    ok("release: version is 1.4.1 or newer", updater.parse_version((ROOT / "version.txt").read_text().strip()) >= (1, 4, 1))
 
 
 def main():

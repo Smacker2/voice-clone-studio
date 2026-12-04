@@ -271,6 +271,7 @@
       voices = j.voices; sample = voices.find(v => v.id === j.active) || null;
     } catch (e) { voices = []; sample = null; }
     renderCatalog(); renderActive();
+    if ($("libPanel") && $("libPanel").open) loadLibrary();
   }
   let previewAudio = null;
   let previewBtn = null;
@@ -281,6 +282,7 @@
       if (el && !el.paused) { try { el.pause(); el.currentTime = 0; } catch (e) {} }
     });
     const sb = document.getElementById("testStopBtn"); if (sb) sb.hidden = true;
+    try { libStop(); } catch (e) {}
   }
   function renderCatalog() {
     const box = $("voices"); box.innerHTML = "";
@@ -363,14 +365,20 @@
     inp.onkeydown = e => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); };
     inp.onblur = () => finish(true);
   }
-  function confirmDelete(v) {
+  async function confirmDelete(v) {
     const dlg = $("confirmDlg");
     $("confirmText").textContent = "“" + v.name + "” and its saved sample will be permanently deleted from this computer.";
+    // 1.4.2: ask what to do with the voice's stored Library files (the full original and training clips)
+    let mine = [];
+    try { const l = await api("/api/library"); mine = l.items.filter(i => i.voice === v.id && !i.current_sample); } catch (e) {}
+    const bytes = mine.reduce((a, i) => a + (i.disk_bytes || 0), 0);
+    $("confirmLibRow").hidden = !mine.length; $("confirmLib").checked = false;
+    $("confirmLibText").textContent = mine.length ? "Also delete its " + mine.length + " stored Library file(s) (" + fmtMB(bytes) + "). If unticked they stay in the Library and can be moved to another voice." : "";
     dlg.returnValue = ""; dlg.showModal();
     dlg.onclose = async () => {
       if (dlg.returnValue === "ok") {
-        try { await api("/api/voices/" + v.id, { method: "DELETE" }); } catch (e) { alert(e.message); }
-        refreshCatalog();
+        try { await api("/api/voices/" + v.id + (mine.length && $("confirmLib").checked ? "?delete_library=true" : ""), { method: "DELETE" }); } catch (e) { alert(e.message); }
+        refreshCatalog(); refreshQueue(); if ($("libPanel").open) loadLibrary();
       }
     };
   }
@@ -1104,7 +1112,7 @@
     let j;
     try { j = await trApi("/training"); } catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; return; }
     trSummary = j; renderTrain(j);
-    if (["preparing", "starting", "running"].includes(j.status) || j.active) trTimer = setTimeout(refreshTrain, 2000);
+    if (["preparing", "starting", "running"].includes(j.status) || j.active || j.queued) trTimer = setTimeout(refreshTrain, 2000);
   }
   function renderTrain(j) {
     const av = j.availability || {};
@@ -1115,10 +1123,21 @@
     // data summary
     const box = $("trData"); box.innerHTML = "";
     const head = document.createElement("div"); head.className = "small";
-    const clipS = (j.clips || []).reduce((a, c) => a + c.seconds, 0);
-    head.textContent = "Training audio: this voice's sample (" + (trVoice.duration || 0).toFixed(0) + " s)" + (j.clips.length ? " + " + j.clips.length + " extra clip(s) (" + fmtDur(clipS) + ")" : "") + ".";
+    const audio = j.audio || [];
+    const usedS = audio.reduce((a, e) => a + (e.used_s != null ? e.used_s : e.seconds || 0), 0);
+    const src = audio.find(e => e.role === "source");
+    head.textContent = "Training audio: " + (src ? "the full original of this voice's sample (" + fmtDur(src.seconds) + ", from the Library)" : "this voice's sample (" + (trVoice.duration || 0).toFixed(0) + " s)")
+      + (j.clips.length ? " + " + j.clips.length + " extra clip(s)" : "") + " · " + fmtDur(usedS) + " in total.";
     box.appendChild(head);
-    const total = (trVoice.duration || 0) + clipS;
+    const total = audio.length ? usedS : (trVoice.duration || 0) + (j.clips || []).reduce((a, c) => a + c.seconds, 0);
+    const capped = audio.some(e => e.used_s != null && e.seconds - e.used_s > 1);
+    if (capped) { const w = document.createElement("div"); w.className = "note warn"; w.textContent = "Only the first 15 minutes of audio are used for one training run."; box.appendChild(w); }
+    if (src) {
+      const ul0 = document.createElement("ul"); const li0 = document.createElement("li");
+      const lab0 = document.createElement("label"); const cb0 = document.createElement("input"); cb0.type = "checkbox"; cb0.checked = true; cb0.disabled = j.active;
+      cb0.onchange = async () => { try { const r = await trApi("/training/audio/" + src.id, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ train: cb0.checked }) }); trSummary = r; renderTrain(r); } catch (e) { $("trClipMsg").textContent = e.message; cb0.checked = !cb0.checked; } };
+      lab0.append(cb0, document.createTextNode(" " + src.name + " · " + fmtDur(src.seconds) + " · full original (linked)")); li0.appendChild(lab0); ul0.appendChild(li0); box.appendChild(ul0);
+    }
     if (total < j.warn_total_s) {
       const w = document.createElement("div"); w.className = "note warn";
       w.textContent = "That's under 1 minute of audio. Training still works, but 1-10 minutes of clean speech of this character gives a much closer match. Add more clips if you have them.";
@@ -1127,7 +1146,10 @@
     if (j.clips.length) {
       const ul = document.createElement("ul");
       j.clips.forEach(c => {
-        const li = document.createElement("li"); li.textContent = c.name + " · " + fmtDur(c.seconds);
+        const li = document.createElement("li");
+        const lab = document.createElement("label"); const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = c.train !== false; cb.disabled = j.active; cb.title = "Include this clip in training";
+        cb.onchange = async () => { try { const r = await trApi("/training/audio/" + c.id, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ train: cb.checked }) }); trSummary = r; renderTrain(r); } catch (e) { $("trClipMsg").textContent = e.message; cb.checked = !cb.checked; } };
+        lab.append(cb, document.createTextNode(" " + c.name + " · " + fmtDur(c.seconds))); li.appendChild(lab);
         const b = document.createElement("button"); b.className = "btn small ghost"; b.textContent = "Remove"; b.type = "button";
         b.disabled = j.active;
         b.onclick = async () => { try { renderTrain(await trApi("/training/clips/" + c.id, { method: "DELETE" })); } catch (e) { $("trClipMsg").textContent = e.message; } };
@@ -1155,9 +1177,17 @@
     const other = trSummary && trSummary.busy && trSummary.busy !== trVoice.id;
     $("trStart").hidden = runningish;
     $("trStart").disabled = !av.ok || other;
-    $("trStart").textContent = (j.resumable && ["cancelled", "interrupted", "error"].includes(j.status)) ? "Resume training" : (j.model ? "Train again" : "Start training");
+    const resumable = j.resumable && ["cancelled", "interrupted", "error"].includes(j.status);
+    $("trStart").textContent = resumable ? "Resume training now" : (j.model ? "Train again now" : "Start training now");
     $("trStart").title = other ? "Another voice is training right now." : "";
-    $("trCancel").hidden = !runningish;
+    $("trQueue").textContent = resumable ? "Add resume to queue" : "Add to queue";
+    $("trQueue").hidden = runningish || !!j.queued;
+    $("trQueue").disabled = !(av.ok || av.transient);
+    $("trStart").hidden = runningish || !!j.queued;
+    $("trQueuedText").textContent = j.queued ? (j.queued.status === "running" ? "This voice is training from the queue." : "In the training queue (position " + j.queued.position + ").") : "";
+    $("trUnqueue").hidden = !j.queued || j.queued.status === "running";
+    $("trQueued").hidden = !j.queued;
+    $("trCancel").hidden = !runningish && !(j.queued && j.queued.status === "running");
     $("trDiscard").hidden = runningish || !j.resumable;
     $("trClipInput").disabled = runningish;
     // trained model
@@ -1185,6 +1215,19 @@
     $("trError").hidden = true;
     const resume = $("trStart").textContent.startsWith("Resume");
     try { renderTrain(await trApi("/training/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ preset: $("trPreset").value, resume }) })); refreshTrain(); }
+    catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; }
+  };
+  function renderTrainQueueBits() { /* the queue panel changed: re-read this voice's queue state */ if (trVoice && !trBusyRefresh) { trBusyRefresh = true; refreshTrain().finally(() => { trBusyRefresh = false; }); } }
+  let trBusyRefresh = false;
+  $("trQueue").onclick = async () => {
+    $("trError").hidden = true;
+    const resume = $("trQueue").textContent.startsWith("Add resume");
+    try { await api("/api/training/queue/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voice: trVoice.id, preset: $("trPreset").value, resume }) }); refreshQueue(); refreshTrain(); }
+    catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; }
+  };
+  $("trUnqueue").onclick = async () => {
+    const q = trSummary && trSummary.queued; if (!q) return;
+    try { await api("/api/training/queue/" + encodeURIComponent(q.id), { method: "DELETE" }); refreshQueue(); refreshTrain(); }
     catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; }
   };
   $("trCancel").onclick = async () => { try { renderTrain(await trApi("/training/cancel", { method: "POST" })); refreshTrain(); } catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; } };
@@ -1226,10 +1269,316 @@
   };
   $("exReveal").onclick = async () => { try { await api("/api/exports/" + encodeURIComponent($("exReveal").dataset.name) + "/reveal", { method: "POST" }); } catch (e) { $("exError").textContent = e.message; $("exError").hidden = false; } };
 
+  // ------------------------------------------------------------ 1.4.2: training queue
+  const ACTIVE_ST = ["preparing", "starting", "running"];
+  const mmss = (s) => { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+  const fmtMB = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : (b / 1e6).toFixed(1) + " MB";
+  let qData = null, qTimer = 0;
+  const QSTATUS = { queued: "Queued", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", interrupted: "Interrupted" };
+  async function qCall(path, method, body) {
+    $("qError").hidden = true;
+    try {
+      const j = await api("/api/training/queue" + path, { method: method || "GET", headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+      qData = j; renderQueue(); return j;
+    } catch (e) { $("qError").textContent = e.message; $("qError").hidden = false; throw e; }
+  }
+  async function refreshQueue() {
+    clearTimeout(qTimer);
+    try { qData = await api("/api/training/queue"); renderQueue(); } catch (e) { /* server restarting */ }
+    const live = qData && (qData.counts.running || qData.counts.queued || qData.manual);
+    qTimer = setTimeout(refreshQueue, live ? 3000 : 15000);
+  }
+  function renderQueue() {
+    const j = qData; if (!j) return;
+    const jobs = j.jobs, open = jobs.filter(x => x.status === "queued" || x.status === "running").length;
+    $("queueBadge").hidden = !jobs.length; $("queueBadge").textContent = open ? open + " waiting / running" : jobs.length + " finished";
+    $("qEmpty").hidden = jobs.length > 0 || !!j.manual;
+    $("qWait").hidden = !(j.waiting && j.counts.queued); $("qWait").textContent = j.waiting || "";
+    $("qManual").hidden = !j.manual;
+    if (j.manual) $("qManual").textContent = "Training now (started from the Train dialog): " + j.manual.voice_name + (j.manual.total ? " · step " + (j.manual.step || 0) + " of " + j.manual.total : "") + ". The queue continues when it finishes.";
+    const ul = $("qList"); ul.innerHTML = "";
+    const queued = jobs.filter(x => x.status === "queued");
+    jobs.forEach(x => {
+      const li = document.createElement("li"); li.className = "qitem " + x.status;
+      const top = document.createElement("div"); top.className = "qtop";
+      const nm = document.createElement("b"); nm.textContent = x.voice_name; top.appendChild(nm);
+      const st = document.createElement("span"); st.className = "qst " + x.status; st.textContent = QSTATUS[x.status] || x.status; top.appendChild(st);
+      const info = document.createElement("span"); info.className = "muted small";
+      info.textContent = (j.preset_labels[x.preset] || x.preset) + " · " + fmtDur(x.audio_s) + " of training audio";
+      top.appendChild(info); li.appendChild(top);
+      if (x.status === "running" || x.status === "done" || (x.percent > 0 && x.status !== "queued")) {
+        const bar = document.createElement("div"); bar.className = "eprog"; const b = document.createElement("div"); b.className = "ebar"; b.style.width = (x.percent || 0) + "%"; bar.appendChild(b); li.appendChild(bar);
+      }
+      const det = document.createElement("div"); det.className = "muted small";
+      if (x.status === "running") det.textContent = (x.train_status === "running" ? "Step " + (x.step || 0) + " of " + x.total + (x.eta_s != null ? " · about " + fmtDur(x.eta_s) + " left" : "") + (x.loss != null ? " · loss " + Number(x.loss).toFixed(3) : "") : (x.message || "Starting…"));
+      else if (x.status === "queued") det.textContent = "Position " + (queued.indexOf(x) + 1) + " of " + queued.length + (x.resume ? " · resumes from its last checkpoint" : "");
+      else det.textContent = x.message || "";
+      li.appendChild(det);
+      const act = document.createElement("div"); act.className = "vactions";
+      const mk = (label, fn, cls, dis) => { const bt = document.createElement("button"); bt.type = "button"; bt.className = "btn small " + (cls || ""); bt.textContent = label; bt.disabled = !!dis; bt.onclick = () => fn().catch(() => {}); act.appendChild(bt); };
+      const id = encodeURIComponent(x.id);
+      if (x.status === "queued") {
+        const qi = queued.indexOf(x);
+        mk("▲", () => qCall("/" + id + "/move", "POST", { direction: "up" }), "ghost", qi === 0);
+        mk("▼", () => qCall("/" + id + "/move", "POST", { direction: "down" }), "ghost", qi === queued.length - 1);
+        mk("Remove", () => qCall("/" + id, "DELETE"), "danger");
+      } else if (x.status === "running") {
+        mk("Cancel", async () => { if (confirm("Cancel the training of " + x.voice_name + "? Its progress is saved and it can be resumed later.")) await qCall("/" + id + "/cancel", "POST"); }, "danger");
+      } else if (x.status === "interrupted") {
+        mk("Resume", () => qCall("/" + id + "/requeue", "POST", { resume: true }));
+        mk("Start again", () => qCall("/" + id + "/requeue", "POST", { resume: false }), "ghost");
+        mk("Remove", () => qCall("/" + id, "DELETE"), "ghost");
+      } else {
+        mk("Queue again", () => qCall("/" + id + "/requeue", "POST", { resume: null }), "ghost", x.status === "done");
+        mk("Remove", () => qCall("/" + id, "DELETE"), "ghost");
+      }
+      li.appendChild(act); ul.appendChild(li);
+    });
+    $("qPause").textContent = j.paused ? "Resume queue" : "Pause queue";
+    $("qPause").disabled = !j.counts.queued && !j.paused;
+    $("qClear").disabled = !(j.counts.done + j.counts.failed + j.counts.cancelled);
+    $("qAutoRun").checked = !!j.settings.auto_run; $("qPauseLive").checked = !!j.settings.pause_when_live;
+    if (j.counts.running || j.counts.queued) $("queuePanel").open = true;
+    if (trVoice && $("trainDlg").open) renderTrainQueueBits();
+  }
+  $("qPause").onclick = () => qCall(qData && qData.paused ? "/resume" : "/pause", "POST").catch(() => {});
+  $("qClear").onclick = () => qCall("/clear-finished", "POST").catch(() => {});
+  $("qAutoRun").onchange = () => qCall("/settings", "POST", { auto_run: $("qAutoRun").checked }).catch(() => {});
+  $("qPauseLive").onchange = () => qCall("/settings", "POST", { pause_when_live: $("qPauseLive").checked }).catch(() => {});
+  $("qAll").onclick = async () => {
+    let u; try { u = await api("/api/training/queue/untrained"); } catch (e) { $("qError").textContent = e.message; $("qError").hidden = false; return; }
+    if (!u.voices.length) { $("qError").textContent = "Every voice is already trained or already in the queue."; $("qError").hidden = false; return; }
+    const ul = $("qaList"); ul.innerHTML = ""; u.voices.forEach(v => { const li = document.createElement("li"); li.textContent = v.name; ul.appendChild(li); });
+    const ps = $("qaPreset"); if (!ps.options.length && qData) Object.entries(qData.preset_labels).forEach(([k, l]) => ps.add(new Option(l, k)));
+    ps.value = qData ? qData.default_preset : "standard";
+    $("queueAllDlg").dataset.ids = JSON.stringify(u.voices.map(v => v.id)); $("queueAllDlg").showModal();
+  };
+  $("qaCancel").onclick = () => $("queueAllDlg").close();
+  $("qaOk").onclick = async () => {
+    const ids = JSON.parse($("queueAllDlg").dataset.ids || "[]"); $("queueAllDlg").close();
+    try { const j = await qCall("/add-untrained", "POST", { preset: $("qaPreset").value, voices: ids });
+      if (j.skipped && j.skipped.length) { $("qError").textContent = "Skipped: " + j.skipped.map(s => s.name + " (" + s.reason + ")").join("; "); $("qError").hidden = false; } } catch (e) {}
+  };
+
+  // ------------------------------------------------------------ 1.4.2: Library
+  let libData = null, libAudio = null, libPlayBtn = null;
+  const LIB_KIND = { upload: "Uploaded file", video: "Video file", youtube: "YouTube", recording: "Recording", clip: "Training clip", sample: "Voice sample", audio: "Uploaded file" };
+  const LIB_ROLE = { source: "Full source", clip: "Training clip", sample: "Voice sample" };
+  function libStop() { try { if (libAudio) { libAudio.pause(); libAudio = null; } } catch (e) {} if (libPlayBtn) { libPlayBtn.textContent = "▶"; libPlayBtn = null; } }
+  async function loadLibrary() {
+    try { libData = await api("/api/library"); } catch (e) { return; }
+    renderLibrary();
+  }
+  function libErr(m) { $("libError").textContent = m; $("libError").hidden = !m; }
+  function renderLibrary() {
+    const j = libData; if (!j) return;
+    const u = j.usage;
+    $("libBadge").hidden = !j.items.length; $("libBadge").textContent = j.items.length + " item" + (j.items.length === 1 ? "" : "s") + " · " + fmtMB(u.bytes);
+    $("libEmpty").hidden = j.items.length > 0;
+    $("libUsage").textContent = j.items.length ? "Total: " + j.items.length + " item(s), " + fmtDur(u.seconds) + " of audio, " + fmtMB(u.bytes) + " on disk" + (u.disk_free != null ? " (" + fmtMB(u.disk_free) + " free on this drive)." : ".") : "";
+    $("libFolder").textContent = "Stored in " + j.folder;
+    const box = $("libList"); box.innerHTML = "";
+    const groups = new Map();
+    j.voices.slice().reverse().forEach(v => groups.set(v.id, { name: v.name, items: [], gone: false }));
+    j.items.forEach(it => { if (!groups.has(it.voice)) groups.set(it.voice, { name: it.voice_name + " (voice deleted)", items: [], gone: true }); groups.get(it.voice).items.push(it); });
+    groups.forEach((g, vid) => {
+      if (!g.items.length) return;
+      const h = document.createElement("div"); h.className = "libgroup";
+      const bytes = (u.by_voice[vid] || {}).bytes || 0;
+      h.textContent = g.name + " · " + g.items.length + " item(s) · " + fmtMB(bytes); box.appendChild(h);
+      g.items.forEach(it => box.appendChild(libRow(it, g.gone)));
+    });
+  }
+  function libRow(it, gone, pick) {
+    const row = document.createElement("div"); row.className = "libitem" + (it.exists ? "" : " missing");
+    const top = document.createElement("div"); top.className = "libtop";
+    const play = document.createElement("button"); play.type = "button"; play.className = "btn small"; play.textContent = "▶"; play.title = "Play / stop"; play.disabled = !it.exists;
+    play.onclick = () => {
+      if (libPlayBtn === play) { libStop(); return; }
+      libStop(); stopAllPlayback();
+      libAudio = new Audio("/api/library/" + it.id + "/audio"); libPlayBtn = play; play.textContent = "■";
+      const reset = () => { if (libPlayBtn === play) { play.textContent = "▶"; libPlayBtn = null; } };
+      libAudio.onended = reset; libAudio.onerror = reset; libAudio.play().catch(reset);
+    };
+    const nm = document.createElement("b"); nm.className = "libname"; nm.textContent = it.name;
+    const role = document.createElement("span"); role.className = "qchip"; role.textContent = LIB_ROLE[it.role] || it.role;
+    top.append(play, nm, role);
+    if (it.linked_sample) { const c = document.createElement("span"); c.className = "qchip trained"; c.textContent = "linked to sample"; c.title = "The voice's " + libData.sample_seconds + " s sample was cut from this file."; top.appendChild(c); }
+    if (it.in_queue) { const c = document.createElement("span"); c.className = "qchip training"; c.textContent = "in queue"; top.appendChild(c); }
+    if (!it.exists) { const c = document.createElement("span"); c.className = "qchip poor"; c.textContent = "file missing"; top.appendChild(c); }
+    row.appendChild(top);
+    const meta = document.createElement("div"); meta.className = "vmeta";
+    let m = (LIB_KIND[it.kind] || it.kind) + " · " + fmtDur(it.duration || 0) + " · " + new Date(it.added).toLocaleDateString([], { dateStyle: "medium" }) + " · " + (it.role === "sample" ? "uses no extra space" : fmtMB(it.disk_bytes));
+    if (it.original && it.original !== it.name) m += " · from " + it.original;
+    if (it.window) m += " · sample window " + mmss(it.window.start) + "–" + mmss(it.window.end);
+    meta.textContent = m; row.appendChild(meta);
+    if (it.url) { const a = document.createElement("div"); a.className = "vmeta"; a.textContent = it.url; row.appendChild(a); }
+    if (pick) return row;
+    const note = document.createElement("input"); note.type = "text"; note.className = "libnote"; note.placeholder = "Add a note…"; note.value = it.note || ""; note.maxLength = 1000;
+    note.onchange = async () => { try { await api("/api/library/" + it.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: note.value }) }); libErr(""); } catch (e) { libErr(e.message); } };
+    row.appendChild(note);
+    const act = document.createElement("div"); act.className = "vactions";
+    const mk = (label, fn, cls, dis) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn " + (cls || ""); b.textContent = label; b.disabled = !!dis; b.onclick = () => fn(b); act.appendChild(b); return b; };
+    if (it.role !== "sample") {
+      const lab = document.createElement("label"); lab.className = "ex-opt libtrain";
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!it.train;
+      cb.onchange = async () => { try { await api("/api/library/" + it.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ train: cb.checked }) }); loadLibrary(); } catch (e) { libErr(e.message); cb.checked = !cb.checked; } };
+      lab.append(cb, document.createTextNode(" Use in training")); act.appendChild(lab);
+    }
+    mk("✎ Rename", () => {
+      const inp = document.createElement("input"); inp.type = "text"; inp.className = "libname-edit"; inp.value = it.name; inp.maxLength = 100;
+      nm.replaceWith(inp); inp.focus(); inp.select();
+      let done = false;
+      const fin = async (save) => { if (done) return; done = true;
+        if (save && inp.value.trim() && inp.value.trim() !== it.name) { try { await api("/api/library/" + it.id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: inp.value.trim() }) }); } catch (e) { libErr(e.message); } }
+        loadLibrary(); };
+      inp.onkeydown = e => { if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); };
+      inp.onblur = () => fin(true);
+    }, "", it.role === "sample" && false);
+    if (it.role !== "sample" && it.voice_exists) mk("✂ Use this window as the sample…", (b) => libWindowEditor(it, row, b), "", !it.exists);
+    if (it.role !== "sample") mk("➜ Move to another voice…", (b) => libMoveEditor(it, row, b), "", false);
+    mk("⬇ Export", async (b) => {
+      try { const r = await api("/api/library/" + it.id + "/export", { method: "POST" }); libErr("");
+        b.textContent = "Saved ✓"; b.title = r.path; const ex = document.createElement("span"); ex.className = "muted small"; ex.textContent = "Saved to " + r.path + " ";
+        const rv = document.createElement("button"); rv.type = "button"; rv.className = "btn small ghost"; rv.textContent = "Show in folder";
+        rv.onclick = async () => { try { await api("/api/exports/" + encodeURIComponent(r.name) + "/reveal", { method: "POST" }); } catch (e) { libErr(e.message); } };
+        ex.appendChild(rv); row.appendChild(ex);
+      } catch (e) { libErr(e.message); }
+    }, "", !it.exists);
+    if (it.role === "sample") { const n = document.createElement("span"); n.className = "muted small"; n.textContent = "This is the voice's own sample. Delete the voice to remove it."; act.appendChild(n); }
+    else mk("🗑 Delete", () => {
+      let msg = "Delete “" + it.name + "” (" + fmtMB(it.disk_bytes) + ") from the Library?";
+      if (it.linked_sample) msg += "\n\nThe voice's 30 s sample stays. Only the link to this full original is removed, so training will use the 30 s sample alone.";
+      if (it.in_queue) msg += "\n\nIt is used by a job in the training queue; that job will fail when its turn comes.";
+      if (!confirm(msg)) return;
+      api("/api/library/" + it.id, { method: "DELETE" }).then(j => { libData = j; renderLibrary(); refreshCatalog(); libErr(""); }).catch(e => libErr(e.message));
+    }, "danger");
+    row.appendChild(act);
+    return row;
+  }
+  function libWindowEditor(it, row, btn) {
+    if (row.querySelector(".libedit")) { row.querySelector(".libedit").remove(); return; }
+    const ed = document.createElement("div"); ed.className = "libedit";
+    const max = Math.max(0, Math.floor((it.duration || 0) - 2));
+    const cur = it.window ? it.window.start : 0;
+    const rng = document.createElement("input"); rng.type = "range"; rng.min = 0; rng.max = max; rng.step = 0.5; rng.value = Math.min(cur, max);
+    const lab = document.createElement("span"); lab.className = "small";
+    const upd = () => { lab.textContent = "Start " + mmss(+rng.value) + " · window " + mmss(+rng.value) + "–" + mmss(Math.min(it.duration, +rng.value + libData.sample_seconds)); };
+    rng.oninput = upd; upd();
+    const pv = document.createElement("button"); pv.type = "button"; pv.className = "btn small"; pv.textContent = "▶ Hear from here";
+    pv.onclick = () => { libStop(); stopAllPlayback(); libAudio = new Audio("/api/library/" + it.id + "/audio#t=" + rng.value + "," + (+rng.value + libData.sample_seconds)); libAudio.currentTime = +rng.value; libAudio.play().catch(() => {}); setTimeout(() => { if (libAudio) libAudio.pause(); }, libData.sample_seconds * 1000); };
+    const go = document.createElement("button"); go.type = "button"; go.className = "btn small primary"; go.textContent = "Use as the sample";
+    go.onclick = async () => {
+      if (!confirm("Replace " + it.voice_name + "'s sample with this " + libData.sample_seconds + " s window? The previous sample is kept as ref.previous.wav in the voice's folder.")) return;
+      go.disabled = true;
+      try { const r = await api("/api/library/" + it.id + "/use-window", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start: +rng.value }) });
+        libData = r; renderLibrary(); refreshCatalog(); libErr(""); }
+      catch (e) { libErr(e.message); go.disabled = false; }
+    };
+    ed.append(rng, lab, pv, go); row.appendChild(ed);
+  }
+  function libMoveEditor(it, row) {
+    if (row.querySelector(".libedit")) { row.querySelector(".libedit").remove(); return; }
+    const ed = document.createElement("div"); ed.className = "libedit";
+    const sel = document.createElement("select"); sel.className = "libsel";
+    libData.voices.filter(v => v.id !== it.voice).forEach(v => sel.add(new Option(v.name, v.id)));
+    const go = document.createElement("button"); go.type = "button"; go.className = "btn small primary"; go.textContent = "Move";
+    go.disabled = !sel.options.length;
+    go.onclick = async () => { try { libData = await api("/api/library/" + it.id + "/move", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voice: sel.value }) }); renderLibrary(); refreshCatalog(); libErr(""); } catch (e) { libErr(e.message); } };
+    ed.append(document.createTextNode("Move to "), sel, go);
+    if (it.role === "source") { const n = document.createElement("span"); n.className = "muted small"; n.textContent = "It becomes a training clip of the other voice."; ed.appendChild(n); }
+    row.appendChild(ed);
+  }
+  $("libPanel").addEventListener("toggle", () => { if ($("libPanel").open) loadLibrary(); else libStop(); });
+  $("queuePanel").addEventListener("toggle", () => { if ($("queuePanel").open) refreshQueue(); });
+
+  // Train dialog: pick from the Library
+  $("trPick").onclick = async () => {
+    await loadLibrary(); if (!libData || !trVoice) return;
+    $("lpName").textContent = trVoice.name;
+    const box = $("lpList"); box.innerHTML = "";
+    const have = new Set((trSummary && trSummary.audio ? trSummary.audio : []).map(a => a.id));
+    const cand = libData.items.filter(it => it.exists && it.role !== "sample" && !(it.voice === trVoice.id && have.has(it.id)));
+    $("lpEmpty").hidden = cand.length > 0;
+    cand.forEach(it => {
+      const r = libRow(it, false, true);
+      const add = document.createElement("button"); add.type = "button"; add.className = "btn small primary"; add.textContent = "Add to training";
+      add.onclick = async () => { try { const j = await trApi("/training/clips/from-library", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ item_id: it.id }) }); renderTrain(j); trSummary = j; add.textContent = j.clip && j.clip.duplicate ? "Already included" : "Added ✓"; add.disabled = true; loadLibrary(); } catch (e) { $("trClipMsg").textContent = e.message; } };
+      r.querySelector(".libtop").appendChild(add); box.appendChild(r);
+    });
+    $("libPickDlg").showModal();
+  };
+  $("lpClose").onclick = () => { libStop(); $("libPickDlg").close(); };
+
+  // ------------------------------------------------------------ 1.4.2: window frame (custom title bar)
+  (function frame() {
+    const qs = new URLSearchParams(location.search);
+    if (qs.get("shell") === "custom") sessionStorage.setItem("pvShell", "custom");
+    const custom = sessionStorage.getItem("pvShell") === "custom";
+    const root = document.documentElement;
+    const apiReady = () => window.pywebview && window.pywebview.api;
+    if (custom) {
+      root.classList.add("custom-frame");
+      $("titlebar").hidden = false; $("edges").hidden = false; $("frameBorder").hidden = false;
+      fetch("/api/version").then(r => r.json()).then(v => { $("tbVer").textContent = "v" + v.version; }).catch(() => {});
+      let maxed = false;
+      const setMax = (m) => { maxed = !!m; root.classList.toggle("is-maximized", maxed); $("tbMax").title = maxed ? "Restore" : "Maximize"; $("tbMax").setAttribute("aria-label", $("tbMax").title);
+        $("tbMax").firstElementChild.innerHTML = maxed ? '<path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z" stroke="currentColor" stroke-width="1.1" fill="none"/>' : '<rect x="1.5" y="1.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.2" fill="none"/>'; };
+      const call = async (name, ...a) => { try { return apiReady() ? await window.pywebview.api[name](...a) : null; } catch (e) { return null; } };
+      $("tbMin").onclick = () => call("minimize");
+      $("tbClose").onclick = () => call("close");
+      const toggleMax = async () => { const r = await call("toggle_maximize"); if (r !== null) setMax(r); };
+      $("tbMax").onclick = toggleMax;
+      $("tbDrag").addEventListener("dblclick", toggleMax);
+      // resize handles: frameless windows have no native border, so drag the edges and tell the window the new size
+      let drag = null, pending = null, inflight = false;
+      const MINW = 820, MINH = 600;
+      const push = async () => {
+        if (inflight || !pending) return; inflight = true; const g = pending; pending = null;
+        await call("set_geometry", g.x, g.y, g.w, g.h); inflight = false; if (pending) push();
+      };
+      document.querySelectorAll(".edge").forEach(el => {
+        el.addEventListener("pointerdown", (e) => {
+          if (maxed || e.button !== 0) return; e.preventDefault(); el.setPointerCapture(e.pointerId);
+          drag = { edge: el.dataset.edge, sx: e.screenX, sy: e.screenY, x: window.screenX, y: window.screenY, w: window.outerWidth, h: window.outerHeight };
+        });
+        el.addEventListener("pointermove", (e) => {
+          if (!drag) return; const d = drag, dx = e.screenX - d.sx, dy = e.screenY - d.sy;
+          let x = d.x, y = d.y, w = d.w, h = d.h;
+          if (d.edge.includes("e")) w = d.w + dx;
+          if (d.edge.includes("s")) h = d.h + dy;
+          if (d.edge.includes("w")) { w = d.w - dx; x = d.x + dx; if (w < MINW) { x = d.x + d.w - MINW; w = MINW; } }
+          if (d.edge.includes("n")) { h = d.h - dy; y = d.y + dy; if (h < MINH) { y = d.y + d.h - MINH; h = MINH; } }
+          pending = { x: Math.round(x), y: Math.round(y), w: Math.max(MINW, Math.round(w)), h: Math.max(MINH, Math.round(h)) }; push();
+        });
+        const end = (e) => { drag = null; try { el.releasePointerCapture(e.pointerId); } catch (x) {} };
+        el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+      });
+      window.addEventListener("pywebviewready", async () => { const r = await call("is_maximized"); if (r !== null) setMax(r); });
+    }
+    // Settings: custom frame toggle
+    fetch("/api/window").then(r => r.json()).then(w => {
+      $("winFrameToggle").checked = !!w.custom_frame;
+      $("winFrameToggle").disabled = !w.supported;
+      const bits = [];
+      if (!w.supported) bits.push("Only available in the Windows desktop app.");
+      else if (w.mode === "browser") bits.push("You are using the app in a browser, so the browser's own window is shown.");
+      if (w.fallback_reason) bits.push(w.fallback_reason);
+      if (bits.length) $("winFrameNote").textContent = bits.join(" ");
+    }).catch(() => {});
+    $("winFrameToggle").onchange = async () => {
+      try { await api("/api/window", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ custom_frame: $("winFrameToggle").checked }) });
+        $("winFrameNote").textContent = "Saved. Close and start the app again to see the " + ($("winFrameToggle").checked ? "custom" : "standard Windows") + " frame."; }
+      catch (e) { $("winFrameNote").textContent = e.message; $("winFrameToggle").checked = !$("winFrameToggle").checked; }
+    };
+  })();
+
   // keep the cards' training chips fresh while a job runs
   setInterval(() => { if (voices.some(v => v.training && ["preparing", "starting", "running"].includes(v.training.status))) refreshCatalog(); }, 5000);
 
   refreshCatalog();
+  refreshQueue();
+  loadLibrary();
 
   pollStatus();
 })();

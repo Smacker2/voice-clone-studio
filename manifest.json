@@ -1,14 +1,14 @@
 {
-  "version": "1.4.1",
-  "notes": "Much lower idle memory. Voice models (text-to-speech XTTS, FreeVC) now load only when you use them, run in their own helper process and are freed after 5 idle minutes; the Seed-VC worker and its GPU memory are freed the same way (never during Live or training). New Settings: Free memory when idle (on, 1-30 min) with RAM and GPU readout and a Free memory now button. First use after a quiet spell takes a little longer to load.",
+  "version": "1.4.2",
+  "notes": "Training queue: line up several voices and they train one after another (reorder, cancel, resume after a restart, queue all untrained voices). Library: long samples are now kept in full and used for training automatically; clips are filed per voice with play, rename, notes, move, export and a re-cut sample window. Themed window frame with a Settings toggle.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "c05a6cb472b3bfbdfa4ca7dea3a726b685a8563fc2a8ab451e1e1e5789d8ac46"
+      "sha256": "e05758a5436b19315c4225a2145064a100941c656ddae7d6a3b7ed1876b23b2d"
     },
     {
       "path": "app.spec",
-      "sha256": "b4548dcc53470d82d33eac39c21528fde820bf6c7390c8ccb008cec7f29d8221"
+      "sha256": "d57a5b8ec31d3e0e75f3fe986ce1fbbcb7e880dbd07f030615b5a7cdf9d8ba0c"
     },
     {
       "path": "assets/icon-512.png",
@@ -44,7 +44,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "592b83b14a6f30ef397b506629fd178f34acfc051d3620dc0c50f67d7ede6b21"
+      "sha256": "80ed80d9dffc123912d60c7b6ff7eb4b6899387b556e348edf5e02efeba4b465"
     },
     {
       "path": "launch-hidden.vbs",
@@ -52,7 +52,11 @@
     },
     {
       "path": "launcher.py",
-      "sha256": "bb81c1857fdf3fc30d9d628ac3db9e6cd38116f3d30876eec646ad241aac4de1"
+      "sha256": "59d7aa6f2f12ecdab4db9e6f67550ad21539e8943fc9db13d8fbb64b85afb056"
+    },
+    {
+      "path": "library.py",
+      "sha256": "df1b79acbb2e0a71cea1f8b4d5e85fde62a85211279a0aeaa8137886877d9de3"
     },
     {
       "path": "memory_manager.py",
@@ -104,11 +108,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "8f66062680d5fd29bb4bec02fea28cd7410c0e8b9495e33919d4ca176e575995"
+      "sha256": "22457a7c6429e32e367f2cdabcea227a2f82e157953210c7824e35c9bd76daa5"
     },
     {
       "path": "static/app.js",
-      "sha256": "e4fef517bbfab6c8d854eae5dfeed6d2970a593b4905e2ed867bc0e0f59fd327"
+      "sha256": "7bdb15aacfa4f04ab8a3a208a2362f78b16d9d8360d447e0f539149535fdf79b"
     },
     {
       "path": "static/favicon.ico",
@@ -124,15 +128,19 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "9a913d8ef33e28751629fab978d913beffdb5a41ed8fb821d4d09904fbea4efc"
+      "sha256": "5dea660d27768ee4360d1adcd1216fffa592837cfe60a80e54b2d0c7bbd36145"
     },
     {
       "path": "static/style.css",
-      "sha256": "8592eb37c5f37b8e54517cb29538ea25474328821bee26c000b65c199e4907d8"
+      "sha256": "e739fc4293478fb3107eab73ea1f94149a2126d767fae4906e4723de28a142a7"
     },
     {
       "path": "static/worklet.js",
       "sha256": "ddc68f6d7d7fb196ab0581d8e07f34f50d550341320597252f7bd5b4818c3974"
+    },
+    {
+      "path": "train_queue.py",
+      "sha256": "13ea7391c213b00cb06fa657a344eb57f376eda8e40cb6613435448680ee45a5"
     },
     {
       "path": "tts_worker.py",
@@ -144,11 +152,15 @@
     },
     {
       "path": "version.txt",
-      "sha256": "7d072b48526b023950e4c48db01e8c273554a6401119f5691e7589ba9bc65d9d"
+      "sha256": "b99b4c7cdf236f59bc9f65d963deaecae3b16a7dad87939cacb9057f7664daee"
     },
     {
       "path": "voice_trainer.py",
-      "sha256": "8042a669a78380b5018bcc9ed44194b63bac5a06450cf15483bbbd42cfcc5961"
+      "sha256": "f10d51848a8c2e0ca08bbd0ba1fbb7e12a29968e9150eb4758c670659839c7f9"
+    },
+    {
+      "path": "windowframe.py",
+      "sha256": "ac058b37bb282650bc4d543f5ebbc92063d453ba08a0cb76dbf389928fa41989"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",
