@@ -1,6 +1,6 @@
 ; Inno Setup script. Build with:  iscc installer.iss     (needs dist\PhantomVoices from PyInstaller)
 #define AppName "Phantom Voices"
-#define AppVersion "1.2.1"
+#define AppVersion "1.2.2"
 #define AppExe "PhantomVoices.exe"
 
 [Setup]

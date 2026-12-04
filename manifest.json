@@ -1,6 +1,6 @@
 {
-  "version": "1.2.1",
-  "notes": "Fix Seed-VC install checksum failure on Windows (case-insensitive file sort).",
+  "version": "1.2.2",
+  "notes": "Reliable automatic restart after an update (waits for the port, logs to data/relaunch.log).",
   "files": [
     {
       "path": "README.md",
@@ -40,7 +40,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "f1eaaac3a1f8bece7525972dd877852e2e9c1c7a1301a1c5ddcc84352a301915"
+      "sha256": "6bc7d3184e7fb8f8e16baa842b83470dbbf7a2128c14003e74f6ef6ad57817b6"
     },
     {
       "path": "launch-hidden.vbs",
@@ -116,11 +116,11 @@
     },
     {
       "path": "updater.py",
-      "sha256": "cd0969eee739e5a526cfcc608a7d11fe2e0cd5c9752bcb877ef270c2d8fd8292"
+      "sha256": "38e32ec8d56b8e9c51c2e5611330ae527651e0f24c36c78c521fd59714629bcf"
     },
     {
       "path": "version.txt",
-      "sha256": "6cf4e084b47f33c9b02ef79279d157833868f8f70514169a768be353ee328fea"
+      "sha256": "c62a5cc61ac4525935753f5ec284c0a052a4b1da4b3a3580dce2b7d77a2154ae"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

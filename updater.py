@@ -614,23 +614,87 @@ def pip_install_requirements(root: Path, python: str) -> dict:
     return {"ok": True}
 
 
-def schedule_relaunch(root: Path, python: str | None = None, delay: float = 1.2) -> None:
-    """Spawn a new launcher after a short delay, so the caller can finish and exit."""
-    python = python or sys.executable
-    if getattr(sys, "frozen", False):
-        target_argv = [sys.executable]
-    else:
-        target_argv = [python, str(root / "launcher.py")]
-    # A tiny delayed exec so the current process can release the port.
-    delayer = (
-        "import time,os,sys; time.sleep(float(sys.argv[1])); "
-        "os.chdir(sys.argv[2]); os.execv(sys.argv[3], sys.argv[3:])"
-    )
-    cmd = [python, "-c", delayer, str(delay), str(root), *target_argv]
-    kwargs: dict = {"cwd": str(root), "env": os.environ.copy(), "close_fds": True}
+_RELAUNCH_HELPER = r"""
+import os, socket, subprocess, sys, time, traceback
+root, port, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+cmd = sys.argv[4:]
+def say(m):
+    try:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + m + "\n")
+    except Exception:
+        pass
+try:
+    say("relaunch helper started, waiting for port %d to free up" % port)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        s = socket.socket()
+        s.settimeout(0.5)
+        try:
+            busy = s.connect_ex(("127.0.0.1", port)) == 0
+        finally:
+            s.close()
+        if not busy:
+            break
+        time.sleep(0.4)
+    time.sleep(0.8)
+    kw = dict(cwd=root, close_fds=True)
     if sys.platform.startswith("win"):
         flags = 0
-        for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        for n in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
+            flags |= int(getattr(subprocess, n, 0))
+        kw.update(creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        kw.update(start_new_session=True)
+    p = subprocess.Popen(cmd, **kw)
+    say("started %r pid=%s" % (cmd, p.pid))
+except Exception:
+    say("relaunch failed:\n" + traceback.format_exc())
+"""
+
+
+def _windowless_python(python: str) -> str:
+    """On Windows prefer pythonw.exe (no console window) next to the given python.exe."""
+    if sys.platform.startswith("win"):
+        p = Path(python)
+        w = p.with_name("pythonw.exe")
+        if p.name.lower() == "python.exe" and w.exists():
+            return str(w)
+    return python
+
+
+def schedule_relaunch(root: Path, python: str | None = None, delay: float = 1.2, port: int | None = None) -> None:
+    """Start a helper that waits for this process to release the port, then starts a fresh launcher.
+
+    Uses Popen instead of os.execv (which does not replace the process on Windows) and logs to
+    data/relaunch.log so a failed restart can be diagnosed.
+    """
+    python = python or sys.executable
+    root = Path(root)
+    if getattr(sys, "frozen", False):
+        target_argv = [sys.executable]
+        helper_python = sys.executable
+    else:
+        target_argv = [_windowless_python(python), str(root / "launcher.py")]
+        helper_python = _windowless_python(python)
+    if port is None:
+        try:
+            port = int(os.environ.get("PORT", "7860"))
+        except ValueError:
+            port = 7860
+    data_dir = root / "data"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    log = str(data_dir / "relaunch.log")
+    env = os.environ.copy()
+    env.pop("VCS_BROWSER", None)
+    cmd = [helper_python, "-c", _RELAUNCH_HELPER, str(root), str(port), log, *target_argv]
+    kwargs: dict = {"cwd": str(root), "env": env, "close_fds": True}
+    if sys.platform.startswith("win"):
+        flags = 0
+        for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
             flags |= int(getattr(subprocess, name, 0))
         kwargs["creationflags"] = flags
         kwargs["stdin"] = subprocess.DEVNULL
