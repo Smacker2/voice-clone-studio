@@ -271,6 +271,15 @@
     renderCatalog(); renderActive();
   }
   let previewAudio = null;
+  let previewBtn = null;
+  function stopAllPlayback() {
+    try { if (previewAudio) { previewAudio.pause(); previewAudio.currentTime = 0; } } catch (e) {}
+    ["samplePlayer", "resultPlayer", "testPlayer", "testOrigPlayer"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && !el.paused) { try { el.pause(); el.currentTime = 0; } catch (e) {} }
+    });
+    const sb = document.getElementById("testStopBtn"); if (sb) sb.hidden = true;
+  }
   function renderCatalog() {
     const box = $("voices"); box.innerHTML = "";
     $("voicesEmpty").hidden = voices.length > 0;
@@ -286,8 +295,13 @@
       const mk = (label, fn, cls) => { const b = document.createElement("button"); b.className = "btn " + (cls || ""); b.textContent = label;
         b.onclick = (e) => { e.stopPropagation(); fn(b); }; act.appendChild(b); return b; };
       mk("▶ Preview", (b) => {
-        if (previewAudio) previewAudio.pause();
-        previewAudio = new Audio("/api/voices/" + v.id + "/preview"); previewAudio.play();
+        if (previewAudio && previewBtn === b && !previewAudio.paused) { stopAllPlayback(); return; }
+        stopAllPlayback();
+        previewAudio = new Audio("/api/voices/" + v.id + "/preview");
+        previewBtn = b; b.textContent = "■ Stop";
+        const reset = () => { if (previewBtn === b) { b.textContent = "▶ Preview"; previewBtn = null; } };
+        previewAudio.onended = reset; previewAudio.onpause = reset; previewAudio.onerror = reset;
+        previewAudio.play().catch(reset);
       });
       if (!(sample && sample.id === v.id)) mk("Use this voice", async () => { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); });
       mk("✎ Rename", () => startRename(v, nameRow, nm));
@@ -694,9 +708,20 @@
   };
   $("testOrigBtn").onclick = () => {
     const a = $("testOrigPlayer");
-    if (a.paused) { $("testPlayer").pause(); a.play().catch(() => {}); }
+    if (a.paused) { stopAllPlayback(); a.play().catch(() => {}); }
     else a.pause();
   };
+  $("testOrigPlayer").addEventListener("play", () => { $("testOrigBtn").textContent = "■ Stop original"; $("testStopBtn").hidden = false; });
+  const origReset = () => { $("testOrigBtn").textContent = "Play original"; };
+  $("testOrigPlayer").addEventListener("pause", origReset);
+  $("testOrigPlayer").addEventListener("ended", origReset);
+  $("testPlayer").addEventListener("play", () => { $("testStopBtn").hidden = false; });
+  $("testStopBtn").onclick = () => { stopAllPlayback(); };
+  const hideStopIfIdle = () => { if ($("testPlayer").paused && $("testOrigPlayer").paused) $("testStopBtn").hidden = true; };
+  ["pause", "ended"].forEach((ev) => { $("testPlayer").addEventListener(ev, hideStopIfIdle); $("testOrigPlayer").addEventListener(ev, hideStopIfIdle); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !["INPUT", "TEXTAREA"].includes((e.target.tagName || ""))) stopAllPlayback();
+  });
   $("sampleError").addEventListener("x", () => {});
 
   // ------------------------------------------------------------ updates
