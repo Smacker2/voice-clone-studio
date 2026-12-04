@@ -244,8 +244,31 @@ class SeedVC:
         self._ref_cache[key] = val
         return val
 
+    def shift_source(self, src_t, semitones: float, method: str):
+        """Pitch-shift the source speech before conversion. Returns (audio, length_factor).
+
+        The speech model has no pitch conditioning (its own semi-tone-shift only exists for the singing
+        model), so the shift is applied to the input. Output length is restored through length_factor:
+        "resample" plays the audio faster/slower (pitch and formants move together, no phase-vocoder
+        artifacts) and Seed-VC's length regulator stretches the content features back to the original
+        duration (length_factor = ratio). "librosa" uses a phase-vocoder shift and keeps the duration."""
+        if not semitones or abs(semitones) < 0.05 or method == "none":
+            return src_t, 1.0
+        torch = self.torch
+        import torchaudio
+        if method == "librosa":
+            import librosa
+            y = librosa.effects.pitch_shift(src_t.squeeze(0).cpu().numpy(), sr=self.sr, n_steps=float(semitones))
+            return torch.tensor(y).unsqueeze(0).float().to(self.device), 1.0
+        ratio = 2.0 ** (float(semitones) / 12.0)
+        new_freq = max(1000, int(round(10000 / ratio)))
+        eff = 10000.0 / new_freq
+        out = torchaudio.functional.resample(src_t, orig_freq=10000, new_freq=new_freq)
+        return out, eff
+
     def convert(self, source: str, target: str, out: str, diffusion_steps: int = 25, cfg_rate: float = 0.7,
-                length_adjust: float = 1.0, max_ref_s: float = 25.0) -> dict:
+                length_adjust: float = 1.0, max_ref_s: float = 25.0, semitones: float = 0.0,
+                shift_method: str = "resample") -> dict:
         import numpy as np
         import soundfile as sf
         import torchaudio
@@ -255,6 +278,9 @@ class SeedVC:
             prompt, mel2, style2 = self.reference(target, max_ref_s)
             src = self.load_wav(source, self.sr)
             src_t = torch.tensor(src).unsqueeze(0).float().to(self.device)
+            semitones = max(-12.0, min(12.0, float(semitones or 0.0)))
+            src_t, len_factor = self.shift_source(src_t, semitones, shift_method)
+            length_adjust = length_adjust * len_factor
             src16 = torchaudio.functional.resample(src_t, self.sr, 16000)
             s_alt = self.semantic_long(src16)
             mel = self.to_mel(src_t.float())
@@ -299,7 +325,8 @@ class SeedVC:
         if peak > 0.99:
             y = y * (0.99 / peak)
         sf.write(out, y, self.sr, subtype="PCM_16")
-        return {"sr": self.sr, "seconds": round(time.time() - t0, 3), "out": out, "samples": int(len(y))}
+        return {"sr": self.sr, "seconds": round(time.time() - t0, 3), "out": out, "samples": int(len(y)),
+                "semitones": round(semitones, 2)}
 
 
 def main(argv=None) -> int:
@@ -370,7 +397,9 @@ def main(argv=None) -> int:
                               diffusion_steps=int(req.get("diffusion_steps", 25)),
                               cfg_rate=float(req.get("cfg_rate", 0.7)),
                               length_adjust=float(req.get("length_adjust", 1.0)),
-                              max_ref_s=float(req.get("max_ref_s", 25)))
+                              max_ref_s=float(req.get("max_ref_s", 25)),
+                              semitones=float(req.get("semitones", 0.0)),
+                              shift_method=str(req.get("shift_method", "resample")))
             emit({"id": rid, "ok": True, **res})
         except Exception as e:  # noqa: BLE001
             log(traceback.format_exc())

@@ -106,7 +106,7 @@ selector: *Auto* (default), *Seed-VC (NVIDIA GPU)* or *FreeVC*. The Live tab sho
   * the model files at pinned revisions from Hugging Face (`data/engines/seed-vc-hf`, sha256-checked).
   The install log is `data/engines/seed-vc-install.log`; the engine's own log is `data/engines/seed-vc-worker.log`
   (*Show log* in the Live tab). Seed-VC runs in its own background process that stays loaded while the app is open.
-  Live phrases use 12 diffusion steps and up to 15 s of the reference; test clips use 30 steps and up to 25 s.
+  Live phrases use 12 diffusion steps by default (8 / 12 / 25 selectable) and up to 15 s of the reference; test clips use 30 steps and up to 25 s.
   Needs an NVIDIA driver 527.41+ (570+ for RTX 50-series), Python 3.10–3.13 and about 12 GB free disk.
 * **FreeVC** (Coqui) is the lighter fallback. It is used when there is no NVIDIA GPU, while Seed-VC is installing,
   if the install fails, if Seed-VC stops working, or when you pick it. The app tells you in plain words when it
@@ -115,9 +115,34 @@ selector: *Auto* (default), *Seed-VC (NVIDIA GPU)* or *FreeVC*. The Live tab sho
 Seed-VC is licensed **GPL-3.0**. It is not bundled with this app; it is downloaded from the official repository on
 your computer when you choose to use it.
 
-**Reference clean-up.** For both engines the app prepares each voice's reference once (cached as
-`ref_prepared.wav` next to `ref.wav`, which is never changed): it keeps the best stretch of clean speech (up to
-25 s), shortens long pauses, trims silence and normalises loudness.
+**Reference clean-up (1.3.0).** For both engines the app prepares each voice's reference once (cached as
+`ref_prepared.wav` + `ref_prepared.json` next to `ref.wav`, which is never changed). The cache is keyed on the
+file *and* on an algorithm version, so a new release re-prepares references automatically. Preparation now:
+* prefers **one clean, contiguous take** of 15-25 s (best speech-to-noise, no clipping, steady level) over stitched
+  snippets, and only stitches when no single take is long enough (takes are separated by digital-silence joins
+  or pauses over 2.5 s); pauses over 1 s inside a take are shortened to 0.6 s;
+* otherwise stitches the best snippets with short natural gaps, trims silence and normalises loudness.
+Each voice card shows a **quality chip** ("Clean single take 20 s" / "Stitched 25 s"), warnings and a hint:
+too short (under 8 s), clipping, noisy, music or a steady tone behind the voice, very quiet, uneven volume.
+The warnings are simple heuristics (energy gate, spectral peak check), not a guarantee either way.
+
+**Pitch matching (1.3.0, Seed-VC only).** The app measures the median pitch (F0, a small numpy YIN detector, no
+extra model) of the prepared reference and of your speech: live uses a running estimate over your voiced phrases
+(smoothed, at most 1 semitone of change per phrase), a test clip uses the whole recording. The shift (-12..+12
+semitones) is applied to your audio before conversion, by resampling (cleaner than a phase vocoder; Seed-VC then
+restores the duration). Seed-VC's own `semi-tone-shift` only exists for its f0-conditioned singing model, so it
+cannot be used with the speech model. In the Live tab: **Auto** (default), **Manual** slider or **Off**, with a
+readout of your pitch, the voice's pitch and the applied shift.
+*Honest note:* Seed-VC already pulls the output pitch toward the reference. In the box CPU experiments (5 pairs,
+WavLM speaker-similarity) a source shift made **no measurable difference** (mean 0.906 without vs 0.893-0.901 with),
+so **Auto applies half of the measured gap** and you can turn it off. If you prefer Off by default, change
+`pitch_mode` in `VOICE_SETTINGS_DEFAULTS` in `seedvc_engine.py`. FreeVC is not pitch-shifted: the same experiment
+gave no consistent gain there (mean 0.772 without, 0.786 half shift, 0.758 full; mixed per pair).
+
+**Live quality (1.3.0).** *Fast / Balanced / Best* = 8 / 12 / 25 diffusion steps per live phrase (Balanced is the
+old behaviour). The Live tab shows how long each phrase took to convert versus how long it lasted; if converting is
+slower than speaking for several phrases in a row, it suggests the next faster preset (you decide). The test clip
+keeps 30 steps by default, selectable (12 / 25 / 30). Settings are saved in `data/voice-settings.json`.
 
 **Headphones warning:** if the monitor plays through speakers your mic picks it up and you get a loud feedback squeal.
 Wear headphones, or switch the monitor off.
@@ -213,7 +238,8 @@ tab, falling back to the default browser only if the window cannot open), ffmpeg
 server.py        FastAPI backend: catalog, upload/ffmpeg, YouTube, XTTS, live WebSocket (Seed-VC / FreeVC), audio routing API
 seedvc_engine.py Seed-VC: GPU check, one-time installer, warm worker client, engine choice (Auto / Seed-VC / FreeVC)
 seedvc_worker.py Seed-VC inference process (runs in data/engines/seed-vc-venv)   requirements-seedvc.txt  its pins
-refprep.py       reference clean-up (best 10-25 s of speech, loudness) for both engines
+refprep.py       reference preparation + quality report (best single take 15-25 s or stitched; loudness) for both engines
+pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
 discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
 launcher.py      native desktop window (WebView2 / pywebview) + server; used by run.bat and the Windows exe

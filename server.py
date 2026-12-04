@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 import audio_out
 import discord_plugin
+import pitch
 import refprep
 import seedvc_engine
 import updater
@@ -579,7 +580,15 @@ class RenameReq(BaseModel):
 
 @app.get("/api/voices")
 def voices_list():
-    return {"voices": [_public(m) for m in list_voices()], "active": get_active()}
+    out = []
+    for m in list_voices():
+        pub = _public(m)
+        try:
+            pub["ref_quality"] = refprep.quality_info(VOICES / m["id"] / "ref.wav")
+        except Exception:  # noqa: BLE001
+            pub["ref_quality"] = None
+        out.append(pub)
+    return {"voices": out, "active": get_active()}
 
 
 @app.patch("/api/voices/{vid}")
@@ -791,14 +800,15 @@ def convert_phrase(audio16k: np.ndarray, target_wav: Path):
     return (out * 32767).astype(np.int16), sr
 
 
-def _seedvc_convert(audio16k: np.ndarray, target_wav: Path, purpose: str):
+def _seedvc_convert(audio16k: np.ndarray, target_wav: Path, purpose: str, steps: int | None = None,
+                    semitones: float = 0.0):
     import soundfile as sf
     tag = uuid.uuid4().hex[:8]
     src = TMP / f"svc_in_{tag}.wav"
     out = TMP / f"svc_out_{tag}.wav"
     try:
         sf.write(str(src), audio16k, LIVE_IN_SR, subtype="PCM_16")
-        res = ENGINES.convert(str(src), str(target_wav), str(out), purpose=purpose)
+        res = ENGINES.convert(str(src), str(target_wav), str(out), purpose=purpose, steps=steps, semitones=semitones)
         y, sr = sf.read(str(out), dtype="float32", always_2d=True)
     finally:
         src.unlink(missing_ok=True)
@@ -810,27 +820,97 @@ def _seedvc_convert(audio16k: np.ndarray, target_wav: Path, purpose: str):
     return (y * 32767).astype(np.int16), int(sr), res
 
 
-def convert_audio(audio16k: np.ndarray, target_wav: Path, purpose: str = "live", engine: str | None = None):
+FREEVC_PITCH = False   # set by the FreeVC pitch experiment (see README); Seed-VC only unless True
+
+
+def _pitch_plan(audio16k: np.ndarray, target_f0: float | None, cfg: dict, tracker, engine: str) -> dict:
+    """Measure the speaker's pitch and decide the semitone shift. Never raises; any failure means shift 0."""
+    mode = cfg.get("pitch_mode", "auto")
+    out = {"mode": mode, "src_hz": None, "tgt_hz": target_f0, "measured_shift": None, "shift": 0.0,
+           "applied": False, "note": None}
+    try:
+        if tracker is not None:
+            tracker.target_hz = target_f0
+            cur = tracker.update(audio16k, LIVE_IN_SR)
+            src_hz, smoothed = cur["src_hz"], cur["shift"] if cur["src_hz"] else None
+        else:
+            m = pitch.median_f0(audio16k, LIVE_IN_SR)
+            src_hz = m.get("hz")
+            smoothed = pitch.semitone_shift(src_hz, target_f0) if src_hz and target_f0 else None
+        out["src_hz"] = src_hz
+        out["measured_shift"] = None if smoothed is None else round(float(smoothed), 2)
+        if mode == "off":
+            out["note"] = "Pitch matching is off."
+        elif mode == "manual":
+            out["shift"] = pitch.clamp_shift(cfg.get("pitch_manual", 0.0))
+        elif smoothed is None:
+            out["note"] = ("Could not measure your pitch yet (needs a few seconds of voiced speech)." if not src_hz
+                           else "No pitch could be measured for this voice's reference.")
+        else:
+            out["shift"] = pitch.auto_shift(smoothed)
+    except Exception as e:  # noqa: BLE001
+        out["note"] = f"Pitch measurement failed ({type(e).__name__})."
+    if engine == "freevc" and not FREEVC_PITCH:
+        out["applied"] = False
+        if out["shift"]:
+            out["note"] = "Pitch shifting is used with Seed-VC only."
+    else:
+        out["applied"] = abs(out["shift"]) >= 0.05
+    out["shift"] = round(float(out["shift"]), 2)
+    return out
+
+
+def _shift_for_freevc(audio16k: np.ndarray, semitones: float) -> np.ndarray:
+    import librosa
+    return librosa.effects.pitch_shift(audio16k.astype(np.float32), sr=LIVE_IN_SR, n_steps=float(semitones)).astype(np.float32)
+
+
+def convert_audio(audio16k: np.ndarray, target_wav: Path, purpose: str = "live", engine: str | None = None,
+                  tracker=None):
     """Convert with the selected engine. Returns (int16 pcm, sr, info).
 
-    info = {"engine": "seedvc"|"freevc", "engine_label", "notice": plain-language fallback message or None}.
-    engine: force an engine for this call (a live session keeps the one it started with)."""
+    info = {"engine": "seedvc"|"freevc", "engine_label", "notice": plain-language fallback message or None,
+            "pitch": {...}, "steps": diffusion steps used, "convert_s", "phrase_s", "quality"}.
+    engine: force an engine for this call (a live session keeps the one it started with).
+    tracker: the live session's pitch tracker (None for a test clip)."""
     ref = refprep.prepared_ref(target_wav)
     notice = None
     if engine is None:
         r = ENGINES.resolve(start_install=True)
         engine, notice = r["engine"], r["notice"]
+    cfg = ENGINES.settings.get()
+    quality = cfg["live_quality"] if purpose == "live" else cfg["test_quality"]
+    steps = (seedvc_engine.LIVE_QUALITY_STEPS if purpose == "live" else seedvc_engine.TEST_QUALITY_STEPS)[quality]
+    try:
+        target_f0 = refprep.reference_f0(target_wav)
+    except Exception:  # noqa: BLE001
+        target_f0 = None
+    plan = _pitch_plan(audio16k, target_f0, cfg, tracker, engine)
+    phrase_s = len(audio16k) / LIVE_IN_SR
+    t0 = time.time()
     if engine == "seedvc":
         try:
-            pcm, sr, res = _seedvc_convert(audio16k, ref, purpose)
+            pcm, sr, res = _seedvc_convert(audio16k, ref, purpose, steps, plan["shift"] if plan["applied"] else 0.0)
             ENGINES.last_engine, ENGINES.last_notice = "seedvc", None
             return pcm, sr, {"engine": "seedvc", "engine_label": "Seed-VC", "notice": None,
-                             "engine_seconds": res.get("seconds")}
+                             "engine_seconds": res.get("seconds"), "pitch": plan, "steps": steps, "quality": quality,
+                             "convert_s": round(time.time() - t0, 3), "phrase_s": round(phrase_s, 2)}
         except seedvc_engine.WorkerError as e:
             notice = f"Seed-VC failed ({e}). Used FreeVC for this clip."
-    pcm, sr = convert_phrase(audio16k, ref)
+            plan = _pitch_plan(audio16k, target_f0, cfg, None, "freevc") if plan["applied"] else plan
+            if not FREEVC_PITCH:
+                plan = dict(plan, applied=False)
+    x = audio16k
+    if plan["applied"] and FREEVC_PITCH and engine != "seedvc":
+        try:
+            x = _shift_for_freevc(audio16k, plan["shift"])
+        except Exception as e:  # noqa: BLE001
+            plan = dict(plan, applied=False, note=f"Pitch shift failed ({type(e).__name__}).")
+    t0 = time.time()
+    pcm, sr = convert_phrase(x, ref)
     ENGINES.last_engine, ENGINES.last_notice = "freevc", notice
-    return pcm, sr, {"engine": "freevc", "engine_label": "FreeVC", "notice": notice}
+    return pcm, sr, {"engine": "freevc", "engine_label": "FreeVC", "notice": notice, "pitch": plan, "steps": None,
+                     "quality": None, "convert_s": round(time.time() - t0, 3), "phrase_s": round(phrase_s, 2)}
 
 
 # ------------------------------------------------------------------ live test clip (record, then play back in the selected voice)
@@ -938,6 +1018,9 @@ async def live_test_convert(rid: str, req: TestConvertReq):
         "engine": info["engine"],
         "engine_label": info["engine_label"],
         "notice": info.get("notice"),
+        "pitch": info.get("pitch"),
+        "steps": info.get("steps"),
+        "quality": info.get("quality"),
     }
 
 
@@ -967,6 +1050,9 @@ async def ws_live(ws: WebSocket):
     voice_ref_path = None
     seq = 0
     session_engine = "freevc"
+    tracker = pitch.PitchTracker(None)
+    ratios: list[float] = []
+    last_suggest = [0.0]
 
     async def worker():
         nonlocal seq
@@ -978,7 +1064,7 @@ async def ws_live(ws: WebSocket):
             seq += 1
             t_conv = time.time()
             try:
-                pcm, sr, info = await run_in_threadpool(convert_audio, audio, voice_ref_path, "live", session_engine)
+                pcm, sr, info = await run_in_threadpool(convert_audio, audio, voice_ref_path, "live", session_engine, tracker)
             except Exception as e:  # noqa: BLE001
                 await ws.send_json({"type": "error", "message": f"Conversion failed: {type(e).__name__}: {e}"})
                 continue
@@ -988,8 +1074,22 @@ async def ws_live(ws: WebSocket):
             await ws.send_json({"type": "phrase", "seq": seq, "convert_ms": round(conv_ms), "latency_ms": round(latency_ms),
                                 "input_s": round(len(audio) / LIVE_IN_SR, 2), "output_s": round(len(pcm) / sr, 2),
                                 "sr": sr, "delivered": delivered, "bytes": int(pcm.nbytes),
-                                "engine": info["engine"], "notice": info.get("notice")})
+                                "engine": info["engine"], "notice": info.get("notice"),
+                                "pitch": info.get("pitch"), "steps": info.get("steps"), "quality": info.get("quality"),
+                                "phrase_s": info.get("phrase_s"), "convert_s": info.get("convert_s")})
             await ws.send_bytes(pcm.tobytes())
+            # latency watch: the first phrase is skipped (GPU warm-up); a sustained ratio above 1 means the
+            # converter cannot keep up with speech, so suggest the next faster preset
+            if seq > 1 and info["engine"] == "seedvc" and info.get("phrase_s"):
+                ratios.append(float(info["convert_s"]) / max(0.3, float(info["phrase_s"])))
+                del ratios[:-6]
+                nxt = seedvc_engine.suggest_lower_quality(info.get("quality") or "", ratios)
+                if nxt and time.time() - last_suggest[0] > 30:
+                    last_suggest[0] = time.time()
+                    await ws.send_json({"type": "suggest", "quality": nxt,
+                                        "label": seedvc_engine.QUALITY_LABELS[nxt],
+                                        "message": (f"Converting takes longer than you speak (about {sum(ratios[-3:]) / 3:.1f}x the length "
+                                                    f"of your phrases), so the voice falls behind. Switch to {seedvc_engine.QUALITY_LABELS[nxt]}?")})
 
     task = None
     try:
@@ -1007,6 +1107,8 @@ async def ws_live(ws: WebSocket):
                         voice_ref_path = voice_ref(vid)
                     except HTTPException as e:
                         await ws.send_json({"type": "error", "message": e.detail}); continue
+                    tracker = pitch.PitchTracker(None)
+                    ratios.clear()
                     plan = ENGINES.resolve(start_install=True)
                     session_engine = plan["engine"]
                     if plan.get("notice"):
@@ -1032,6 +1134,7 @@ async def ws_live(ws: WebSocket):
                 elif data.get("type") == "voice":      # switch voice mid-session
                     try:
                         voice_ref_path = voice_ref(data.get("voice_id"))
+                        tracker.shift = None          # a different target voice: start the shift smoothing over
                         await ws.send_json({"type": "voice", "voice_id": data["voice_id"]})
                     except HTTPException as e:
                         await ws.send_json({"type": "error", "message": e.detail})
@@ -1082,6 +1185,28 @@ def engine_install():
         raise HTTPException(400, "Seed-VC needs an NVIDIA graphics card, and none was found.")
     ENGINES.retry()
     return engine_status()
+
+
+class VoiceSettingsReq(BaseModel):
+    pitch_mode: str | None = None
+    pitch_manual: float | None = None
+    live_quality: str | None = None
+    test_quality: str | None = None
+
+
+@app.get("/api/voice-settings")
+def voice_settings_get():
+    return ENGINES.settings.public()
+
+
+@app.post("/api/voice-settings")
+def voice_settings_post(req: VoiceSettingsReq):
+    """Pitch mode / manual semitones and the live + test-clip quality presets. Takes effect on the next phrase."""
+    try:
+        ENGINES.settings.update(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return ENGINES.settings.public()
 
 
 @app.get("/api/engine/log")

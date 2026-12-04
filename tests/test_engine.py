@@ -506,8 +506,8 @@ def test_refprep():
     # 2 s silence, then 15 x (2 s speech + 1.5 s pause) = 52.5 s of audio with 30 s of speech
     y = np.concatenate([sil(2.0)] + [np.concatenate([burst(2.0, 150 + 7 * i), sil(1.5)]) for i in range(15)])
     out, info = refprep.prepare_array(y, sr)
-    ok("refprep: long clip trimmed to <= 25 s", len(out) / sr <= 25.01 and info["mode"] == "trimmed", info)
-    ok("refprep: mostly speech after squeezing pauses", info["speech_s"] / info["prepared_s"] > 0.8, info)
+    ok("refprep: long clip trimmed to <= 25 s", len(out) / sr <= 25.01 and info["mode"] == "single", info)
+    ok("refprep: mostly speech after squeezing long pauses (v2: 1.5 s pauses -> 0.6 s)", info["speech_s"] / info["prepared_s"] > 0.7, info)
     rms = float(np.sqrt(np.mean(out[np.abs(out) > 0.02] ** 2)))
     ok("refprep: loudness normalised near -20 dBFS speech, peak <= 0.95", 0.05 < rms < 0.2 and np.max(np.abs(out)) <= 0.951, (rms, float(np.max(np.abs(out)))))
     short = np.concatenate([sil(1.0), burst(6.0), sil(3.0)])
@@ -676,6 +676,357 @@ def test_server():
     ok("server: live phrase converted by Seed-VC with live params", phrase is not None and phrase["engine"] == "seedvc" and fw.calls[-1][3]["diffusion_steps"] == se.LIVE_PARAMS["diffusion_steps"], phrase)
 
 
+# ------------------------------------------------------------------ 1.3.0: pitch matching
+def _voiced(f0, sec=2.0, sr=16000, jitter=0.0):
+    t = np.arange(int(sec * sr)) / sr
+    ph = 2 * np.pi * np.cumsum(f0 * (1 + jitter * np.sin(2 * np.pi * 4 * t))) / sr
+    y = sum(a * np.sin(k * ph) for k, a in ((1, 1.0), (2, 0.5), (3, 0.3), (4, 0.15)))
+    return (0.25 * y / 2.0 * (0.7 + 0.3 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
+
+
+def test_pitch():
+    import pitch
+    for f in (100.0, 140.0, 220.0, 300.0):
+        m = pitch.median_f0(_voiced(f, 1.5, jitter=0.01), 16000)
+        ok(f"pitch: median F0 of a {f:.0f} Hz voice", m["hz"] is not None and abs(m["hz"] - f) / f < 0.03, m.get("hz"))
+    # same signal at other sample rates (anti-aliased resample before analysis)
+    m = pitch.median_f0(_voiced(180.0, 1.5, sr=44100), 44100)
+    ok("pitch: works from 44.1 kHz audio", m["hz"] is not None and abs(m["hz"] - 180) < 6, m.get("hz"))
+    rng = np.random.default_rng(1)
+    ok("pitch: noise / silence -> no pitch (None), no crash", pitch.median_f0(rng.normal(0, 0.1, 24000).astype(np.float32), 16000)["hz"] is None
+       and pitch.median_f0(np.zeros(16000, np.float32), 16000)["hz"] is None)
+    ok("pitch: too-short clip -> None", pitch.median_f0(_voiced(150, 0.1), 16000)["hz"] is None)
+    ok("pitch: empty array -> None", pitch.median_f0(np.zeros(0, np.float32), 16000)["hz"] is None)
+    ok("pitch: semitone math (octave up = +12)", abs(pitch.semitone_shift(100, 200) - 12) < 1e-9 and abs(pitch.semitone_shift(200, 100) + 12) < 1e-9)
+    ok("pitch: semitone shift is clamped to +-12", pitch.semitone_shift(50, 800) == 12 and pitch.semitone_shift(800, 50) == -12)
+    ok("pitch: missing pitch -> 0 shift", pitch.semitone_shift(None, 150) == 0 and pitch.semitone_shift(150, None) == 0 and pitch.semitone_shift(0, 150) == 0)
+    ok("pitch: clamp handles NaN/garbage/huge", pitch.clamp_shift(float("nan")) == 0 and pitch.clamp_shift("x") == 0 and pitch.clamp_shift(99) == 12 and pitch.clamp_shift(-99) == -12)
+    ok("pitch: Auto applies half the measured gap", abs(pitch.auto_shift(6.0) - 3.0) < 1e-9 and pitch.AUTO_STRENGTH == 0.5)
+    # tracker: a male speaker (110 Hz) with a female target (220 Hz) -> positive, smoothed, running estimate
+    tr = pitch.PitchTracker(220.0)
+    r0 = tr.update(np.zeros(16000, np.float32))
+    ok("pitch tracker: no speech yet -> shift 0, no source pitch", r0["src_hz"] is None and r0["shift"] == 0.0)
+    r1 = tr.update(_voiced(110.0, 1.2, jitter=0.01))
+    ok("pitch tracker: first phrase gives the measured gap (+12 st, clamped)", r1["src_hz"] and abs(r1["src_hz"] - 110) < 5 and r1["shift"] >= 11.0, r1)
+    tr = pitch.PitchTracker(150.0)
+    a = tr.update(_voiced(120.0, 1.2))["shift"]
+    seq = [tr.update(_voiced(hz, 1.0))["shift"] for hz in (120.0, 121.0, 119.0, 120.0)]
+    ok("pitch tracker: steady voice -> steady shift (deadband)", max(seq) - min(seq) < 0.5 and 3.0 < a < 5.0, (a, seq))
+    tr = pitch.PitchTracker(150.0)
+    tr.update(_voiced(120.0, 1.2))
+    s_before = tr.current()["shift"]
+    tr.frames = []; tr.src_hz = None
+    tr.update(_voiced(240.0, 1.2))   # speaker suddenly an octave up: shift must move by at most MAX_STEP per phrase
+    ok("pitch tracker: shift changes are rate-limited", abs(tr.current()["shift"] - s_before) <= pitch.PitchTracker.MAX_STEP * 2 + 1e-6, (s_before, tr.current()["shift"]))
+    tr = pitch.PitchTracker(None)
+    ok("pitch tracker: unknown target -> shift 0", tr.update(_voiced(120.0, 1.2))["shift"] == 0.0)
+
+
+def test_voice_settings():
+    p = TMPROOT / "vs1" / "voice-settings.json"
+    vs = se.VoiceSettings(p)
+    d = vs.get()
+    ok("settings: defaults (auto pitch, balanced live, max test)", d == se.VOICE_SETTINGS_DEFAULTS and d["pitch_mode"] == "auto" and d["live_quality"] == "balanced" and d["test_quality"] == "max", d)
+    ok("settings: quality presets map to 8/12/25 live steps", se.LIVE_QUALITY_STEPS == {"fast": 8, "balanced": 12, "best": 25})
+    ok("settings: test clip still defaults to 30 steps", se.TEST_QUALITY_STEPS[d["test_quality"]] == 30 == se.TEST_PARAMS["diffusion_steps"])
+    vs.update({"pitch_mode": "manual", "pitch_manual": 4.5, "live_quality": "best"})
+    vs2 = se.VoiceSettings(p)
+    ok("settings: saved to disk and reloaded", vs2.get()["pitch_mode"] == "manual" and vs2.get()["pitch_manual"] == 4.5 and vs2.get()["live_quality"] == "best")
+    ok("settings: manual shift clamped to +-12", vs.update({"pitch_manual": 40})["pitch_manual"] == 12 and vs.update({"pitch_manual": -40})["pitch_manual"] == -12)
+    for bad in ({"pitch_mode": "wild"}, {"live_quality": "ultra"}, {"test_quality": "fast"}, {"pitch_manual": "abc"}, {"pitch_manual": float("nan")}):
+        try:
+            vs.update(bad); raised = False
+        except ValueError:
+            raised = True
+        ok(f"settings: rejects {bad}", raised)
+    p.write_text("{not json")
+    ok("settings: corrupt file -> defaults", se.VoiceSettings(p).get() == se.VOICE_SETTINGS_DEFAULTS)
+    p.write_text(json.dumps({"pitch_mode": "zzz", "pitch_manual": 999, "live_quality": 5, "test_quality": "best"}))
+    g = se.VoiceSettings(p).get()
+    ok("settings: hand-edited values sanitised", g["pitch_mode"] == "auto" and g["pitch_manual"] == 12 and g["live_quality"] == "balanced" and g["test_quality"] == "best", g)
+    ok("settings: tolerates None / unknown keys", vs.update({"pitch_mode": None, "bogus": 1})["pitch_mode"] in ("auto", "manual", "off"))
+    ok("settings: suggest lower after 3 slow phrases", se.suggest_lower_quality("best", [1.4, 1.2, 1.1]) == "balanced" and se.suggest_lower_quality("balanced", [2, 2, 2]) == "fast")
+    ok("settings: no suggestion when keeping up / too few / already Fast",
+       se.suggest_lower_quality("best", [1.4, 0.6, 1.1]) is None and se.suggest_lower_quality("best", [2, 2]) is None and se.suggest_lower_quality("fast", [3, 3, 3]) is None
+       and se.suggest_lower_quality("weird", [3, 3, 3]) is None)
+    # manager passes steps / semitones through to the worker
+    class W:
+        def __init__(self): self.params = None; self.status = "ready"
+        def public(self): return {"status": "ready"}
+        def convert(self, s, t, o, params, timeout=0): self.params = params; return {"ok": True}
+        def stop(self): pass
+    w = W()
+    m = se.EngineManager(se.Paths(TMPROOT / "vs2", ROOT), installer=SimpleNamespace(is_installed=lambda: True, public=lambda: {}, state={}), worker=w, detect=lambda: GPU_3060)
+    m.convert("a", "b", "c", purpose="live", steps=8, semitones=3.0)
+    ok("manager: steps override and semitones reach the worker", w.params["diffusion_steps"] == 8 and w.params["semitones"] == 3.0, w.params)
+    m.convert("a", "b", "c", purpose="live")
+    ok("manager: defaults unchanged when no steps/semitones", w.params["diffusion_steps"] == se.LIVE_PARAMS["diffusion_steps"] and "semitones" not in w.params, w.params)
+    m.convert("a", "b", "c", purpose="live", semitones=40)
+    ok("manager: semitones clamped to +-12 before the worker", w.params["semitones"] == 12.0, w.params)
+    m.convert("a", "b", "c", purpose="live", semitones=0.01)
+    ok("manager: negligible shift is not sent", "semitones" not in w.params)
+
+
+def test_worker_shift():
+    import seedvc_worker as sw
+    calls = {}
+
+    class T:      # minimal tensor stand-in
+        def __init__(self, n=1): self.n = n
+        def squeeze(self, *_): return self
+        def cpu(self): return self
+        def numpy(self): return np.zeros(100, np.float32)
+        def unsqueeze(self, *_): return self
+        def float(self): return self
+        def to(self, *_): return self
+
+    fake_tr = SimpleNamespace(tensor=lambda y: T())
+    fake_ta = SimpleNamespace(functional=SimpleNamespace(resample=lambda x, orig_freq, new_freq: calls.setdefault("rs", (orig_freq, new_freq)) and T()))
+    sys.modules["torchaudio"] = fake_ta
+    try:
+        w = SimpleNamespace(torch=fake_tr, sr=22050, device="cpu")
+        src = T()
+        out, f = sw.SeedVC.shift_source(w, src, 0.0, "resample")
+        ok("worker: zero shift is a no-op", out is src and f == 1.0)
+        out, f = sw.SeedVC.shift_source(w, src, 5.0, "none")
+        ok("worker: method none is a no-op", out is src and f == 1.0)
+        out, f = sw.SeedVC.shift_source(w, src, 12.0, "resample")
+        ok("worker: +12 st resample = twice as fast, length factor ~2", abs(f - 2.0) < 0.01 and calls["rs"][1] == 5000, (f, calls))
+        calls.clear()
+        out, f = sw.SeedVC.shift_source(w, src, -12.0, "resample")
+        ok("worker: -12 st resample = half speed, length factor ~0.5", abs(f - 0.5) < 0.01 and calls["rs"][1] == 20000, (f, calls))
+        calls.clear()
+        out, f = sw.SeedVC.shift_source(w, src, 3.0, "resample")
+        ok("worker: +3 st length factor matches the 2^(3/12) ratio within 0.1%", abs(f / (2 ** 0.25) - 1) < 0.001, f)
+    finally:
+        sys.modules.pop("torchaudio", None)
+
+
+# ------------------------------------------------------------------ 1.3.0: reference quality
+def test_refprep_v2():
+    import soundfile as sf
+    sr = 22050
+    rng = np.random.default_rng(3)
+
+    def speech(sec, f=170.0):
+        """Speech-like: 1.6 s voiced phrases with a gliding pitch and breath noise, 0.35 s pauses with room noise."""
+        parts, tot = [], 0.0
+        while tot < sec:
+            n = min(1.6, sec - tot)
+            tt = np.arange(int(n * sr)) / sr
+            ph = 2 * np.pi * np.cumsum(f * (1 + 0.12 * np.sin(2 * np.pi * 0.9 * tt + f))) / sr
+            v = (0.22 * np.sin(ph) + 0.1 * np.sin(2 * ph) + 0.05 * np.sin(3 * ph)) * (0.5 + 0.5 * np.abs(np.sin(2 * np.pi * 2.3 * tt)))
+            parts += [(v + rng.normal(0, 0.004, len(tt))).astype(np.float32), sil(0.35)]
+            tot += n + 0.35
+        return np.concatenate(parts)[: int(sec * sr)]
+
+    sil = lambda sec, a=0.001: rng.normal(0, a, int(sec * sr)).astype(np.float32)
+    gap = lambda sec: np.zeros(int(sec * sr), np.float32)      # digital silence = a join between clips
+    # (a) one continuous 20 s take -> clean single take, never stitched
+    one = np.concatenate([sil(0.5), speech(20.0), sil(0.5)])
+    out, info = refprep.prepare_array(one, sr)
+    ok("refprep v2: one 20 s take -> single, 15-25 s, good grade", info["mode"] == "single" and 15 <= info["prepared_s"] <= 25.01 and info["grade"] == "good" and not info["warnings"], info)
+    # (b) several short clips joined by digital silence -> stitched
+    clips = [speech(4.0, 150 + 20 * i) for i in range(5)]
+    st = np.concatenate(sum([[c, gap(0.5)] for c in clips], []))
+    out, info = refprep.prepare_array(st, sr)
+    ok("refprep v2: five 4 s snippets -> stitched", info["mode"] == "stitched" and info["takes"] >= 5, info)
+    # (c) a long clean take among short snippets: the long take wins
+    mixed = np.concatenate([speech(3.0, 200), gap(0.5), speech(18.0, 140), gap(0.5), speech(2.0, 260)])
+    out, info = refprep.prepare_array(mixed, sr)
+    ok("refprep v2: prefers the long clean take over stitching snippets", info["mode"] == "single" and info["takes"] == 3 and info["prepared_s"] >= 15, info)
+    # (d) too short
+    out, info = refprep.prepare_array(np.concatenate([sil(0.3), speech(4.0), sil(0.3)]), sr)
+    codes = {w["code"] for w in info["warnings"]}
+    ok("refprep v2: under 8 s -> 'too short' warning + guidance", "too_short" in codes and info["grade"] != "good" and "15" in info["guidance"], info)
+    # (e) clipping
+    loud = np.clip(speech(20.0) * 6, -1, 1)
+    out, info = refprep.prepare_array(np.concatenate([sil(0.3), loud, sil(0.3)]), sr)
+    ok("refprep v2: clipped recording -> clipping warning", "clipping" in {w["code"] for w in info["warnings"]} and info["clip_pct"] > 0.1, info)
+    # (f) noisy
+    t = np.arange(int(20 * sr)) / sr
+    noisy = speech(20.0) + rng.normal(0, 0.05, int(20 * sr)).astype(np.float32)
+    out, info = refprep.prepare_array(noisy, sr)
+    ok("refprep v2: loud background noise -> noisy warning", "noisy" in {w["code"] for w in info["warnings"]}, info)
+    # (g) music-like: steady chord under the voice
+    chord = sum(0.025 * np.sin(2 * np.pi * f * t) for f in (261.6, 329.6, 392.0, 523.3)).astype(np.float32)
+    musical = speech(20.0)[: len(chord)] + chord[: int(20 * sr)]
+    out, info = refprep.prepare_array(musical, sr)
+    ok("refprep v2: steady musical tones behind speech -> music warning", "music" in {w["code"] for w in info["warnings"]}, info)
+    # (h) cache key includes the algorithm version; ref.wav never modified
+    vd = TMPROOT / "voice-v2"
+    vd.mkdir(parents=True, exist_ok=True)
+    ref = vd / "ref.wav"
+    sf.write(str(ref), one, sr, subtype="PCM_16")
+    orig = ref.read_bytes()
+    p = refprep.prepared_ref(ref)
+    meta = json.loads((vd / "ref_prepared.json").read_text())
+    ok("refprep v2: cache records the algorithm version", meta["v"] == refprep.PREP_VERSION == 2 and meta["algo"] == 2, {k: meta.get(k) for k in ("v", "algo")})
+    meta["v"] = 1
+    meta.pop("f0_hz", None)
+    (vd / "ref_prepared.json").write_text(json.dumps(meta))
+    m_old = p.stat().st_mtime_ns
+    time.sleep(0.02)
+    refprep.prepared_ref(ref)
+    meta2 = json.loads((vd / "ref_prepared.json").read_text())
+    ok("refprep v2: an older cached version is re-prepared", meta2["v"] == 2 and p.stat().st_mtime_ns != m_old)
+    ok("refprep v2: user's ref.wav is byte-identical", ref.read_bytes() == orig)
+    q = refprep.quality_info(ref)
+    ok("refprep v2: quality_info has what the voice card shows", q and q["mode"] == "single" and q["grade"] and "guidance" in q and isinstance(q["warnings"], list), q)
+    f0 = refprep.reference_f0(ref)
+    ok("refprep v2: reference F0 measured and cached", f0 and abs(f0 - 170) < 15, f0)
+    ok("refprep v2: unreadable ref -> no quality info, no crash", refprep.quality_info(vd / "missing.wav") is None and refprep.reference_f0(vd / "missing.wav") is None)
+    # (i) digital pause sorting pitfall: gaps never leak into the output as long silence
+    out, info = refprep.prepare_array(st, sr)
+    ok("refprep v2: stitched output has no long dead gaps", info["speech_s"] / info["prepared_s"] > 0.75, info)
+
+
+# ------------------------------------------------------------------ 1.3.0: server integration
+def test_server_v130():
+    import soundfile as sf
+    from fastapi.testclient import TestClient
+    import server
+    c = TestClient(server.app)
+    E = server.ENGINES
+
+    class FakeInst:
+        installed = True; state = {"status": "ready"}
+        def is_installed(self): return True
+        def start(self): return True
+        def public(self): return {"status": "ready", "installed": True}
+
+    class FW:
+        def __init__(self): self.status = "ready"; self.error = None; self.calls = []; self.delay = 0.0
+        def public(self): return {"status": "ready"}
+        def start(self): return {"event": "ready"}
+        def convert(self, s, t, o, params, timeout=0):
+            self.calls.append((s, t, o, dict(params)))
+            if self.delay: time.sleep(self.delay)
+            sf.write(o, np.zeros(22050, np.float32) + 0.1, 22050, subtype="PCM_16")
+            return {"ok": True, "sr": 22050, "seconds": 0.5}
+        def stop(self): pass
+
+    fw = FW()
+    E.installer, E.worker = FakeInst(), fw
+    E._gpu = GPU_3060
+    E.fails = 0
+    fv = []
+    server.convert_phrase = lambda audio, target: (fv.append(len(audio)) or (np.zeros(16000, np.int16), 16000))
+    server.ensure_vc = lambda: None
+
+    r = c.get("/api/voice-settings")
+    ok("server: GET /api/voice-settings", r.status_code == 200 and r.json()["pitch_mode"] in ("auto", "manual", "off") and r.json()["live_steps"]["fast"] == 8, r.json())
+    c.post("/api/voice-settings", json={"pitch_mode": "auto", "live_quality": "balanced", "test_quality": "max"})
+    r = c.post("/api/voice-settings", json={"pitch_mode": "wild"})
+    ok("server: bad pitch mode -> 400", r.status_code == 400)
+    r = c.post("/api/voice-settings", json={"live_quality": "ultra"})
+    ok("server: bad quality -> 400", r.status_code == 400)
+    r = c.post("/api/voice-settings", json={"pitch_manual": 3.5})
+    ok("server: partial update keeps other settings", r.status_code == 200 and r.json()["pitch_manual"] == 3.5 and r.json()["live_quality"] == "balanced")
+    c.post("/api/voice-settings", json={"pitch_manual": 0})
+
+    vd = server.VOICES / "ba0123456789"
+    vd.mkdir(parents=True, exist_ok=True)
+    sr = 22050
+    t = np.arange(sr * 20) / sr
+    sf.write(str(vd / "ref.wav"), (0.3 * np.sin(2 * np.pi * 220 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 2 * t))).astype(np.float32), sr, subtype="PCM_16")
+    (vd / "meta.json").write_text(json.dumps({"id": "ba0123456789", "name": "High voice", "created": "x", "source": "upload", "duration": 20.0}))
+    j = [v for v in c.get("/api/voices").json()["voices"] if v["id"] == "ba0123456789"][0]
+    ok("server: voice list carries reference quality", j.get("ref_quality") and j["ref_quality"]["mode"] in ("single", "stitched") and "warnings" in j["ref_quality"], j.get("ref_quality"))
+
+    td = server.TEST_DIR / "bbbbbbbbbbbb"
+    td.mkdir(parents=True, exist_ok=True)
+    low = (0.3 * np.sin(2 * np.pi * 110 * np.arange(32000) / 16000) * (0.7 + 0.3 * np.sin(2 * np.pi * 3 * np.arange(32000) / 16000))).astype(np.float32)
+    sf.write(str(td / "original.wav"), low, 16000, subtype="PCM_16")
+    body = {"voice_id": "ba0123456789"}
+    url = "/api/live-test/bbbbbbbbbbbb/convert"
+
+    r = c.post(url, json=body); j = r.json()
+    st = fw.calls[-1][3]["semitones"] if "semitones" in fw.calls[-1][3] else 0
+    ok("server: Auto pitch on a 110 Hz speaker -> 220 Hz voice shifts UP (half of the +12 gap)", r.status_code == 200 and 4.0 <= st <= 7.0 and j["pitch"]["applied"] and j["pitch"]["src_hz"] and abs(j["pitch"]["src_hz"] - 110) < 6 and abs(j["pitch"]["tgt_hz"] - 220) < 10, (st, j["pitch"]))
+    ok("server: test clip uses 30 steps by default and reports them", fw.calls[-1][3]["diffusion_steps"] == 30 and j["steps"] == 30)
+    c.post("/api/voice-settings", json={"test_quality": "balanced"})
+    c.post(url, json=body)
+    ok("server: test clip quality select -> 12 steps", fw.calls[-1][3]["diffusion_steps"] == 12)
+    c.post("/api/voice-settings", json={"test_quality": "max"})
+
+    c.post("/api/voice-settings", json={"pitch_mode": "manual", "pitch_manual": -4})
+    j = c.post(url, json=body).json()
+    ok("server: Manual pitch applies exactly the slider value", fw.calls[-1][3]["semitones"] == -4 and j["pitch"]["shift"] == -4 and j["pitch"]["mode"] == "manual", (fw.calls[-1][3], j["pitch"]))
+    c.post("/api/voice-settings", json={"pitch_mode": "manual", "pitch_manual": 12})
+    c.post(url, json=body)
+    ok("server: Manual +12 st reaches the worker unclamped-beyond-12", fw.calls[-1][3]["semitones"] == 12)
+    c.post("/api/voice-settings", json={"pitch_mode": "off"})
+    j = c.post(url, json=body).json()
+    ok("server: pitch Off -> no semitones sent, readout still measured", "semitones" not in fw.calls[-1][3] and not j["pitch"]["applied"] and j["pitch"]["src_hz"], j["pitch"])
+    c.post("/api/voice-settings", json={"pitch_mode": "auto"})
+    sf.write(str(td / "original.wav"), np.zeros(32000, np.float32), 16000, subtype="PCM_16")
+    r = c.post(url, json=body); j = r.json()
+    ok("server: unmeasurable speech -> no shift, a note, conversion still works", r.status_code == 200 and "semitones" not in fw.calls[-1][3] and j["pitch"]["note"], j["pitch"])
+    sf.write(str(td / "original.wav"), low, 16000, subtype="PCM_16")
+
+    # FreeVC fallback: pitch is Seed-VC only (see README: no consistent gain measured on FreeVC)
+    c.post("/api/engine/settings", json={"engine": "freevc"})
+    fv.clear(); n = len(fw.calls)
+    j = c.post(url, json=body).json()
+    ok("server: FreeVC conversion is not pitch-shifted (Seed-VC only)", j["engine"] == "freevc" and not j["pitch"]["applied"] and len(fw.calls) == n and "Seed-VC only" in (j["pitch"]["note"] or ""), j["pitch"])
+    c.post("/api/engine/settings", json={"engine": "auto"})
+
+    # live session: quality steps, pitch readout, smoothing, suggest
+    def phrase_session(n_phrases, hz=110.0, wait=40):
+        out = []
+        with c.websocket_connect("/ws/live") as ws:
+            ws.send_text(json.dumps({"type": "start", "voice_id": "ba0123456789"}))
+            for _ in range(8):
+                if ws.receive_json()["type"] == "ready": break
+            tone = (_voiced(hz, 0.7) * 32767 * 3).clip(-32767, 32767).astype("<i2")
+            quiet = np.zeros(9600, "<i2")
+            for _ in range(n_phrases):
+                for ch in np.array_split(np.concatenate([tone, quiet]), 13):
+                    ws.send_bytes(ch.tobytes())
+                got = 0
+                for _ in range(wait):
+                    m = ws.receive_json()
+                    if m["type"] == "phrase":
+                        ws.receive_bytes(); out.append(m); break
+                    if m["type"] == "suggest":
+                        out.append(m)
+            for _ in range(6):                      # a suggestion is sent right after the phrase's audio; drain it
+                ws.send_bytes(quiet[:1600].tobytes())
+            for _ in range(6):
+                m = ws.receive_json()
+                if m["type"] == "suggest":
+                    out.append(m); break
+        return out
+
+    for q, steps in (("fast", 8), ("balanced", 12), ("best", 25)):
+        c.post("/api/voice-settings", json={"live_quality": q, "pitch_mode": "auto"})
+        ph = [m for m in phrase_session(1) if m["type"] == "phrase"][0]
+        ok(f"server: live {q} -> {steps} diffusion steps", fw.calls[-1][3]["diffusion_steps"] == steps and ph["steps"] == steps and ph["quality"] == q, (fw.calls[-1][3], ph.get("steps")))
+    ok("server: live phrase reports pitch, convert time and phrase length", ph["pitch"]["applied"] and ph["pitch"]["src_hz"] and ph["convert_s"] is not None and ph["phrase_s"] > 0.3, ph)
+    ok("server: live Auto shifts a low speaker up toward the voice", fw.calls[-1][3].get("semitones", 0) > 3, fw.calls[-1][3])
+    c.post("/api/voice-settings", json={"live_quality": "best", "pitch_mode": "off"})
+    msgs = phrase_session(1)
+    ok("server: live pitch Off -> no shift", "semitones" not in fw.calls[-1][3])
+
+    # slow conversions -> one suggestion to go one preset lower; fast ones -> none
+    fw.delay = 2.5
+    c.post("/api/voice-settings", json={"live_quality": "best"})
+    msgs = phrase_session(4, wait=60)
+    sug = [m for m in msgs if m["type"] == "suggest"]
+    ok("server: live suggests a lower preset when converting is slower than speaking", len(sug) == 1 and sug[0]["quality"] == "balanced" and "Balanced" in sug[0]["message"], sug)
+    fw.delay = 0.0
+    msgs = phrase_session(4)
+    ok("server: no suggestion when conversion keeps up", not [m for m in msgs if m["type"] == "suggest"])
+    c.post("/api/voice-settings", json={"live_quality": "balanced", "pitch_mode": "auto", "pitch_manual": 0, "test_quality": "max"})
+
+    # static UI is wired to the new endpoints
+    html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    ok("ui: quality + pitch controls present", all(k in html for k in ('id="qualitySeg"', 'id="pitchSeg"', 'id="pitchSlider"', 'min="-12"', 'max="12"', 'id="latReadout"', 'id="testQuality"', 'id="pitchSrc"', 'id="pitchTgt"', 'id="pitchApplied"')))
+    ok("ui: script uses the settings API, suggestions and ref quality", all(k in js for k in ("/api/voice-settings", 'm.type === "suggest"', "ref_quality", "qchip")))
+
+
 # ------------------------------------------------------------------ updater / release integration
 def test_release_integration():
     rels = [rel for _, rel in updater.iter_shippable(ROOT)]
@@ -694,7 +1045,8 @@ def test_release_integration():
 
 def main():
     tests = [test_detect, test_choose_torch, test_resolve, test_preferences, test_hosts_and_source, test_installer,
-             test_worker, test_manager, test_refprep, test_server, test_release_integration]
+             test_worker, test_manager, test_refprep, test_server,
+             test_pitch, test_voice_settings, test_worker_shift, test_refprep_v2, test_server_v130, test_release_integration]
     for t in tests:
         try:
             t()

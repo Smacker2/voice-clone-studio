@@ -307,7 +307,25 @@
       mk("✎ Rename", () => startRename(v, nameRow, nm));
       mk("🗑 Delete", () => confirmDelete(v), "danger");
       card.onclick = async () => { if (!(sample && sample.id === v.id)) { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); } };
-      card.append(nameRow, meta, act); box.appendChild(card);
+      card.append(nameRow, meta);
+      const q = v.ref_quality;
+      if (q) {
+        const row = document.createElement("div"); row.className = "vmeta";
+        const chip = document.createElement("span"); chip.className = "qchip " + (q.grade || "ok");
+        const kind = q.mode === "single" ? "Clean single take" : q.mode === "stitched" ? "Stitched" : "Reference";
+        chip.textContent = kind + " · " + (q.prepared_s || 0).toFixed(0) + " s";
+        chip.title = "What the voice engine actually hears: " + (q.prepared_s || 0).toFixed(1) + " s prepared from " + (q.original_s || 0).toFixed(1) + " s recorded. Your original recording is never changed.";
+        row.appendChild(chip); card.appendChild(row);
+        if (q.warnings && q.warnings.length) {
+          const ul = document.createElement("ul"); ul.className = "qwarn";
+          q.warnings.forEach(w => { const li = document.createElement("li"); li.textContent = w.text; ul.appendChild(li); });
+          card.appendChild(ul);
+        }
+        if (q.guidance && (q.grade !== "good" || (q.warnings && q.warnings.length))) {
+          const g = document.createElement("p"); g.className = "qguide"; g.textContent = q.guidance; card.appendChild(g);
+        }
+      }
+      card.appendChild(act); box.appendChild(card);
     });
   }
   function startRename(v, row, nm) {
@@ -534,7 +552,8 @@
     catch (e) { return liveErr("Microphone access was blocked or no microphone was found. Allow mic access (works on localhost / https only)."); }
     running = true; $("liveBtnLabel").textContent = "■ Stop live"; $("liveBtn").classList.remove("primary");
     liveState("loading", "Connecting…"); lat = []; phrases = 0; $("phraseLog").innerHTML = "";
-    $("phraseCount").textContent = "0"; ["latLast", "latAvg", "latConv"].forEach(i => $(i).textContent = "—");
+    $("phraseCount").textContent = "0"; $("latReadout").textContent = "Waiting for a phrase…"; $("suggestNote").hidden = true;
+    ["latLast", "latAvg", "latConv"].forEach(i => $(i).textContent = "—");
     playCtx = new (window.AudioContext || window.webkitAudioContext)();
     browserGain = playCtx.createGain(); browserGain.connect(playCtx.destination); nextPlay = 0;
     await saveAudio();
@@ -549,12 +568,14 @@
       else if (m.type === "error") liveErr(m.message);
       else if (m.type === "notice") engineNotice(m.message);
       else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); startMic(); refreshEngine(); }
+      else if (m.type === "suggest") showSuggest(m);
       else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
       else if (m.type === "phrase") {
         pending = m; phrases++; lat.push(m.latency_ms);
         $("latLast").textContent = (m.latency_ms / 1000).toFixed(1) + " s"; $("latConv").textContent = (m.convert_ms / 1000).toFixed(1) + " s";
         $("latAvg").textContent = (lat.reduce((a, b) => a + b, 0) / lat.length / 1000).toFixed(1) + " s"; $("phraseCount").textContent = phrases;
         if (m.notice) engineNotice(m.notice);
+        showLatency(m); showPitch(m.pitch);
         const li = document.createElement("li"); li.textContent = `#${m.seq}: ${m.input_s}s spoken → ${m.output_s}s converted${m.engine ? " (" + (m.engine === "seedvc" ? "Seed-VC" : "FreeVC") + ")" : ""} · monitor ${m.delivered.monitor ? "✓" : "–"} · virtual mic ${m.delivered.virtual ? "✓" : "–"}`;
         $("phraseLog").prepend(li);
       }
@@ -697,9 +718,12 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voice_id: sample.id })
       });
+      showPitch(j.pitch);
       $("testPlayer").src = j.url + "?t=" + Date.now();
       $("testSaveBtn").href = j.url + "?download=1"; $("testSaveBtn").hidden = false;
-      $("testResultMeta").textContent = "“" + j.voice_name + "” · " + j.duration.toFixed(1) + " s, converted in " + j.seconds_taken + " s" + (j.engine_label ? " with " + j.engine_label : "");
+      $("testResultMeta").textContent = "“" + j.voice_name + "” · " + j.duration.toFixed(1) + " s, converted in " + j.seconds_taken + " s" + (j.engine_label ? " with " + j.engine_label : "")
+        + (j.steps ? " · " + j.steps + " steps" : "")
+        + (j.pitch && j.pitch.applied ? " · pitch " + fmtSt(j.pitch.shift) : "");
       if (j.notice) engineNotice(j.notice);
       refreshEngine();
       $("testResult").hidden = false;
@@ -730,6 +754,48 @@
 
   // ------------------------------------------------------------ voice engine (Seed-VC / FreeVC)
   let engineTimer = 0, engineNoticeText = "", engineLogOpen = false;
+  // ---- voice controls: live quality, latency readout, pitch matching ----
+  const fmtSt = (x) => (x > 0 ? "+" : "") + Number(x).toFixed(1) + " st";
+  let vset = { pitch_mode: "auto", pitch_manual: 0, live_quality: "balanced", test_quality: "max" };
+  let suggestQ = null;
+  function paintSettings() {
+    document.querySelectorAll("#qualitySeg button").forEach(b => b.classList.toggle("on", b.dataset.q === vset.live_quality));
+    document.querySelectorAll("#pitchSeg button").forEach(b => b.classList.toggle("on", b.dataset.m === vset.pitch_mode));
+    $("pitchManualRow").hidden = vset.pitch_mode !== "manual";
+    $("pitchSlider").value = vset.pitch_manual; $("pitchSliderVal").textContent = fmtSt(vset.pitch_manual);
+    $("testQuality").value = vset.test_quality;
+  }
+  async function saveSettings(patch) {
+    Object.assign(vset, patch); paintSettings();
+    try { vset = await api("/api/voice-settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) }); paintSettings(); }
+    catch (e) { liveErr(e.message); }
+  }
+  async function loadSettings() { try { vset = await api("/api/voice-settings"); paintSettings(); } catch (e) { /* keep defaults */ } }
+  document.querySelectorAll("#qualitySeg button").forEach(b => b.onclick = () => { $("suggestNote").hidden = true; saveSettings({ live_quality: b.dataset.q }); });
+  document.querySelectorAll("#pitchSeg button").forEach(b => b.onclick = () => saveSettings({ pitch_mode: b.dataset.m }));
+  let sliderT = null;
+  $("pitchSlider").oninput = () => { const v = parseFloat($("pitchSlider").value); $("pitchSliderVal").textContent = fmtSt(v); clearTimeout(sliderT); sliderT = setTimeout(() => saveSettings({ pitch_manual: v }), 250); };
+  $("testQuality").onchange = () => saveSettings({ test_quality: $("testQuality").value });
+  function showLatency(m) {
+    if (!m.phrase_s || m.convert_s == null) return;
+    const r = m.convert_s / Math.max(0.3, m.phrase_s);
+    const keeps = r <= 1.0;
+    $("latReadout").textContent = "Converted " + m.phrase_s.toFixed(1) + " s of speech in " + m.convert_s.toFixed(1) + " s (" + r.toFixed(1) + "x) · " + (keeps ? "keeping up" : "falling behind")
+      + (m.steps ? " · " + m.steps + " steps" : "");
+  }
+  function showSuggest(m) { suggestQ = m.quality; $("suggestText").textContent = m.message; $("suggestYes").textContent = "Switch to " + m.label; $("suggestNote").hidden = false; }
+  $("suggestYes").onclick = () => { if (suggestQ) saveSettings({ live_quality: suggestQ }); $("suggestNote").hidden = true; };
+  $("suggestNo").onclick = () => { $("suggestNote").hidden = true; };
+  function showPitch(p) {
+    if (!p) return;
+    $("pitchSrc").textContent = p.src_hz ? Math.round(p.src_hz) + " Hz" : "—";
+    $("pitchTgt").textContent = p.tgt_hz ? Math.round(p.tgt_hz) + " Hz" : "—";
+    $("pitchApplied").textContent = p.applied ? fmtSt(p.shift) : (p.mode === "off" ? "off" : "0 st");
+    $("pitchNote").textContent = p.note || (p.mode === "auto" && p.measured_shift != null && p.applied
+      ? "Measured gap " + fmtSt(p.measured_shift) + "; Auto applies half of it, because the voice engine already moves your voice toward the target." : "");
+  }
+  loadSettings();
+
   function engineNotice(msg) { engineNoticeText = msg || ""; $("engineNotice").textContent = engineNoticeText; $("engineNotice").hidden = !engineNoticeText; }
   function renderEngine(e) {
     const inst = e.install || {}, w = e.worker || {};

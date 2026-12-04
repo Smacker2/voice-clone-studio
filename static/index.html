@@ -190,6 +190,46 @@
       </div>
       <div class="note error" id="liveError" hidden></div>
       <ul class="phrases" id="phraseLog"></ul>
+      <div class="voice-controls" id="voiceControls">
+        <div class="vc-row">
+          <b>Live quality</b>
+          <div class="seg" id="qualitySeg" role="group" aria-label="Live quality">
+            <button type="button" data-q="fast" title="8 diffusion steps: fastest, slightly rougher">Fast</button>
+            <button type="button" data-q="balanced" title="12 diffusion steps: the default">Balanced</button>
+            <button type="button" data-q="best" title="25 diffusion steps: closest to the target voice, slowest">Best</button>
+          </div>
+          <span class="muted small" id="qualityHint">Seed-VC only. Takes effect on your next phrase.</span>
+        </div>
+        <div class="vc-row">
+          <span class="muted">Speed</span>
+          <b id="latReadout">Waiting for a phrase…</b>
+        </div>
+        <div class="note info" id="suggestNote" hidden>
+          <span id="suggestText"></span>
+          <button type="button" class="btn small" id="suggestYes">Switch</button>
+          <button type="button" class="btn small ghost" id="suggestNo">Not now</button>
+        </div>
+        <div class="vc-row">
+          <b>Pitch matching</b>
+          <div class="seg" id="pitchSeg" role="group" aria-label="Pitch matching">
+            <button type="button" data-m="auto" title="Measures your pitch and the voice's pitch and nudges your voice toward it">Auto</button>
+            <button type="button" data-m="manual" title="You choose the shift">Manual</button>
+            <button type="button" data-m="off" title="No pitch shift">Off</button>
+          </div>
+          <span class="muted small">Seed-VC only. Applies to live and test clips.</span>
+        </div>
+        <div class="vc-row" id="pitchManualRow" hidden>
+          <span class="muted">Shift</span>
+          <input type="range" id="pitchSlider" min="-12" max="12" step="0.5" value="0" aria-label="Manual pitch shift in semitones">
+          <b id="pitchSliderVal">0 st</b>
+        </div>
+        <div class="stats pitch-stats">
+          <div><span class="muted">Your pitch</span><b id="pitchSrc">—</b></div>
+          <div><span class="muted">Voice pitch</span><b id="pitchTgt">—</b></div>
+          <div><span class="muted">Applied shift</span><b id="pitchApplied">—</b></div>
+        </div>
+        <p class="muted small" id="pitchNote"></p>
+      </div>
       <div class="engine-panel" id="enginePanel">
         <div class="engine-head">
           <b>Voice engine:</b> <span id="engineActive">checking…</span>
@@ -224,6 +264,15 @@
           <button type="button" class="btn" id="testOrigBtn" disabled>Play original</button>
           <button type="button" class="btn danger" id="testStopBtn" hidden>■ Stop playback</button>
           <a class="btn" id="testSaveBtn" hidden download="cloned-test.wav">Save clip</a>
+        </div>
+        <div class="vc-row test-quality">
+          <label for="testQuality" class="muted">Test clip quality</label>
+          <select id="testQuality" aria-label="Test clip quality">
+            <option value="balanced">Balanced (12 steps)</option>
+            <option value="best">Best (25 steps)</option>
+            <option value="max" selected>Maximum (30 steps, default)</option>
+          </select>
+          <span class="muted small">Seed-VC only.</span>
         </div>
         <div class="progress" id="testProgress" hidden><div class="bar"></div></div>
         <p class="muted" id="testConvertState" hidden>Converting…</p>

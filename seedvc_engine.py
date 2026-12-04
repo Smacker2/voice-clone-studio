@@ -84,6 +84,16 @@ ALLOWED_HOSTS = {"github.com", "codeload.github.com", "huggingface.co", "downloa
 LIVE_PARAMS = {"diffusion_steps": 12, "cfg_rate": 0.7, "length_adjust": 1.0, "max_ref_s": 15}
 TEST_PARAMS = {"diffusion_steps": 30, "cfg_rate": 0.7, "length_adjust": 1.0, "max_ref_s": 25}
 
+# Live quality presets -> diffusion steps (balanced = LIVE_PARAMS). Test clips are rendered offline, so they
+# can afford more steps; the default there stays at the higher setting (30).
+LIVE_QUALITY_STEPS = {"fast": 8, "balanced": 12, "best": 25}
+TEST_QUALITY_STEPS = {"balanced": 12, "best": 25, "max": 30}
+QUALITY_LABELS = {"fast": "Fast", "balanced": "Balanced", "best": "Best", "max": "Maximum"}
+SHIFT_METHOD = "resample"
+MAX_PITCH_SHIFT = 12.0
+
+VOICE_SETTINGS_DEFAULTS = {"pitch_mode": "auto", "pitch_manual": 0.0, "live_quality": "balanced", "test_quality": "max"}
+
 ENGINE_CHOICES = ("auto", "seedvc", "freevc")
 ENGINE_LABELS = {"seedvc": "Seed-VC", "freevc": "FreeVC"}
 
@@ -107,6 +117,7 @@ class Paths:
         self.worker_log = self.engines / "seed-vc-worker.log"
         self.marker = self.engines / "seed-vc-installed.json"
         self.settings = self.data / "engine-settings.json"
+        self.voice_settings = self.data / "voice-settings.json"
         self.requirements = self.app_root / "requirements-seedvc.txt"
         self.worker_script = self.app_root / "seedvc_worker.py"
 
@@ -660,6 +671,91 @@ class Worker:
             self.status = "stopped"
 
 
+# --------------------------------------------------------------------------- pitch / quality settings
+class VoiceSettings:
+    """Pitch mode (auto / manual semitones) and quality presets for live and test clips. Saved to
+    data/voice-settings.json; every value is validated, so a hand-edited or corrupt file falls back to defaults."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._cache: dict | None = None
+
+    @staticmethod
+    def sanitize(d: dict | None) -> dict:
+        d = d if isinstance(d, dict) else {}
+        out = dict(VOICE_SETTINGS_DEFAULTS)
+        if d.get("pitch_mode") in ("auto", "manual", "off"):
+            out["pitch_mode"] = d["pitch_mode"]
+        try:
+            v = float(d.get("pitch_manual", 0.0))
+            if v == v:
+                out["pitch_manual"] = round(max(-MAX_PITCH_SHIFT, min(MAX_PITCH_SHIFT, v)), 1)
+        except (TypeError, ValueError):
+            pass
+        if d.get("live_quality") in LIVE_QUALITY_STEPS:
+            out["live_quality"] = d["live_quality"]
+        if d.get("test_quality") in TEST_QUALITY_STEPS:
+            out["test_quality"] = d["test_quality"]
+        return out
+
+    def get(self) -> dict:
+        with self._lock:
+            if self._cache is None:
+                try:
+                    raw = json.loads(self.path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raw = {}
+                self._cache = self.sanitize(raw)
+            return dict(self._cache)
+
+    def update(self, changes: dict) -> dict:
+        cur = self.get()
+        for k, v in (changes or {}).items():
+            if k not in VOICE_SETTINGS_DEFAULTS or v is None:
+                continue
+            if k == "pitch_mode" and v not in ("auto", "manual", "off"):
+                raise ValueError("pitch_mode must be auto, manual or off")
+            if k == "live_quality" and v not in LIVE_QUALITY_STEPS:
+                raise ValueError("live_quality must be fast, balanced or best")
+            if k == "test_quality" and v not in TEST_QUALITY_STEPS:
+                raise ValueError("test_quality must be balanced, best or max")
+            if k == "pitch_manual":
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError("pitch_manual must be a number") from None
+                if f != f:
+                    raise ValueError("pitch_manual must be a number")
+            cur[k] = v
+        cur = self.sanitize(cur)
+        with self._lock:
+            self._cache = cur
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(cur), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+        return dict(cur)
+
+    def public(self) -> dict:
+        return {**self.get(), "live_steps": dict(LIVE_QUALITY_STEPS), "test_steps": dict(TEST_QUALITY_STEPS),
+                "labels": dict(QUALITY_LABELS), "max_shift": MAX_PITCH_SHIFT}
+
+
+def suggest_lower_quality(current: str, recent_ratios: list[float], min_phrases: int = 3, limit: float = 1.0):
+    """Live auto-suggestion: if the last `min_phrases` phrases each took longer to convert than they lasted
+    (ratio = convert seconds / phrase seconds > limit) and a faster preset exists, return that preset."""
+    order = ["best", "balanced", "fast"]
+    if current not in order or current == "fast" or len(recent_ratios) < min_phrases:
+        return None
+    if all(r > limit for r in recent_ratios[-min_phrases:]):
+        return order[order.index(current) + 1]
+    return None
+
+
 # --------------------------------------------------------------------------- engine choice
 def read_preference(paths: Paths) -> str:
     try:
@@ -720,6 +816,7 @@ class EngineManager:
         self.p = paths
         self.installer = installer or Installer(paths)
         self.worker = worker or Worker(paths)
+        self.settings = VoiceSettings(paths.voice_settings)
         self._detect = detect or detect_nvidia
         self._gpu = None
         self._gpu_lock = threading.Lock()
@@ -768,8 +865,14 @@ class EngineManager:
             self.last_error = str(e)
             raise
 
-    def convert(self, source: str, target: str, out: str, purpose: str = "live") -> dict:
+    def convert(self, source: str, target: str, out: str, purpose: str = "live", steps: int | None = None,
+                semitones: float = 0.0) -> dict:
         params = dict(LIVE_PARAMS if purpose == "live" else TEST_PARAMS)
+        if steps:
+            params["diffusion_steps"] = int(steps)
+        if semitones and abs(semitones) >= 0.05:
+            params["semitones"] = round(max(-MAX_PITCH_SHIFT, min(MAX_PITCH_SHIFT, float(semitones))), 2)
+            params["shift_method"] = SHIFT_METHOD
         try:
             res = self.worker.convert(source, target, out, params)
             self.fails = 0
@@ -790,6 +893,7 @@ class EngineManager:
                     "error": g.get("error")},
             "install": self.installer.public(), "worker": self.worker.public(),
             "last_error": self.last_error, "fails": self.fails,
+            "settings": self.settings.public(),
             "seedvc": {"commit": SEEDVC_COMMIT, "license": SEEDVC_LICENSE, "torch": TORCH_VERSION,
                        "live": LIVE_PARAMS, "test": TEST_PARAMS},
         }

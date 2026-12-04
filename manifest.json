@@ -1,10 +1,10 @@
 {
-  "version": "1.2.2",
-  "notes": "Reliable automatic restart after an update (waits for the port, logs to data/relaunch.log).",
+  "version": "1.3.0",
+  "notes": "Pitch matching (Auto/Manual/Off, Seed-VC), live quality presets Fast/Balanced/Best with latency readout and slow-conversion suggestion, and better reference preparation: prefers one clean 15-25 s take, with a quality indicator and tips on every voice card. References are re-prepared automatically.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "d36c14af30105ba527ac0ba5224dd040b5280803d2ef10111139deec3379d56a"
+      "sha256": "b51c4e9203cf4e29545a892eb7b21e6c5b05a61cd2eb1ab7311eae99c92e06d5"
     },
     {
       "path": "app.spec",
@@ -40,7 +40,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "6bc7d3184e7fb8f8e16baa842b83470dbbf7a2128c14003e74f6ef6ad57817b6"
+      "sha256": "838a06c954022f1f0a21efb877bb72308f1027e2987e1300c5bf2eb2bdc8bbc7"
     },
     {
       "path": "launch-hidden.vbs",
@@ -51,8 +51,12 @@
       "sha256": "c7ef8469fa23434afa2ced62244eec2bb3ef85d4496f539990f3a4c15fdd8d27"
     },
     {
+      "path": "pitch.py",
+      "sha256": "f73dd946282312c3d0ccb68e76fe623b8b28237f0e3e905e6c8f8b3bfda44b44"
+    },
+    {
       "path": "refprep.py",
-      "sha256": "b0f623f46260cebce8a3896f081e7beb6e5e58a02d26062f9fe79852f87d8358"
+      "sha256": "34e1cd7a0e899930e653fb5e5f26f001d491fcf3ee8a748e756a301029a01bbe"
     },
     {
       "path": "release.py",
@@ -76,19 +80,19 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "0fbd8d6290332e03c589207e4e50177c62c04cfdef2fbd0e234dfe192742ace9"
+      "sha256": "3bc2c0322e3e6e599c8eae988a83b5bba02240a2b87d87ea3e835176e655f238"
     },
     {
       "path": "seedvc_worker.py",
-      "sha256": "da7036663343525506ce2ec0f668d63f59f83446e2365233e74e2ee63740e7f8"
+      "sha256": "77dcff926e0693738f30c49430f2affab8f6e7d57b10d56170a20ba82495c688"
     },
     {
       "path": "server.py",
-      "sha256": "7ab22c8681b6a2954acdb0817d45c70138b5c846046444ac2fa0462ae8df0b28"
+      "sha256": "c9a822708abad67f295e160840e2021a3c8a181b3613b507bead0558695a282a"
     },
     {
       "path": "static/app.js",
-      "sha256": "a3686862af015f08c16908518bd59967008ab0685cb1853a0ec4e0fe0763959b"
+      "sha256": "6ae70cda122226770d63f419c71805bdb3be341bbff377b2cc68286a30f70085"
     },
     {
       "path": "static/favicon.ico",
@@ -104,11 +108,11 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "f33ef4499cc0e1cb56b220915546bf9f42b29371467245bf8d1e99f0f094d6bb"
+      "sha256": "dd9af819ed95c8c804fc4f9bc92d52ac06241158caa67504aeab8b1dabce63e4"
     },
     {
       "path": "static/style.css",
-      "sha256": "6999b005d87332244f6a841302120d17a2df9584a2a3b973a6e0e6b6daad9073"
+      "sha256": "80707dcaeb8c0ac492f11cc6fd10774c18b0d2597d7613806897dfe3407341a3"
     },
     {
       "path": "static/worklet.js",
@@ -120,7 +124,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "c62a5cc61ac4525935753f5ec284c0a052a4b1da4b3a3580dce2b7d77a2154ae"
+      "sha256": "64d23f858ef51b0f996e4966d4e27c0371b437e2d2787890b1f7ad22d4ec5663"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",
