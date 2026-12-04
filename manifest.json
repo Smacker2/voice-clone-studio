@@ -1,6 +1,6 @@
 {
-  "version": "1.1.0",
-  "notes": "Phantom Voices 1.1.0",
+  "version": "1.1.1",
+  "notes": "Fix: desktop window failed to open on some pywebview versions (icon option).",
   "files": [
     {
       "path": "README.md",
@@ -40,7 +40,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "2dc25f5f5a123b9824e961558cef3c9d965218c12230d452b824607950da5603"
+      "sha256": "b0a2821905eb9a7de6a199df9e16a07a625feaf9affdae22fb4a8d7247391f96"
     },
     {
       "path": "launch-hidden.vbs",
@@ -48,7 +48,7 @@
     },
     {
       "path": "launcher.py",
-      "sha256": "dc9625c4a10529a78f7979a675278df565f40209c0bb0f99ed463575d45f3312"
+      "sha256": "c7ef8469fa23434afa2ced62244eec2bb3ef85d4496f539990f3a4c15fdd8d27"
     },
     {
       "path": "release.py",
@@ -104,7 +104,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "1575e1af4a95f12f70b4ee6a6adce8160953d93ea17dc2611b90883ccc3ad3b8"
+      "sha256": "cc52f678848b814373757b460383bf61960e4943c203735adde0a350b3e50989"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

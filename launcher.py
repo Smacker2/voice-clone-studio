@@ -220,13 +220,28 @@ def open_desktop_window(url: str) -> bool:
     icon = ROOT / "assets" / "icon.ico"
     if not icon.exists():
         icon = ROOT / "static" / "favicon.ico"
-    if icon.exists():
-        kw["icon"] = str(icon)
-    webview.create_window(**kw)
+    import inspect
+
+    def _supported(fn, wanted: dict) -> dict:
+        # Different pywebview versions accept different options; pass only the ones this one knows.
+        try:
+            params = inspect.signature(fn).parameters
+            if any(p.kind == p.VAR_KEYWORD for p in params.values()):
+                return wanted
+            return {k: v for k, v in wanted.items() if k in params}
+        except Exception:  # noqa: BLE001
+            return wanted
+
+    webview.create_window(**_supported(webview.create_window, kw))
     start_kw = dict(private_mode=False, storage_path=str(_storage_dir()))
     if sys.platform.startswith("win"):
         start_kw["gui"] = "edgechromium"
-    webview.start(**start_kw)
+    elif icon.exists():
+        start_kw["icon"] = str(icon)
+    try:
+        webview.start(**_supported(webview.start, start_kw))
+    except TypeError:
+        webview.start()
     return True
 
 
