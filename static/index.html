@@ -229,6 +229,17 @@
           <div><span class="muted">Applied shift</span><b id="pitchApplied">—</b></div>
         </div>
         <p class="muted small" id="pitchNote"></p>
+        <div class="vc-row">
+          <b>Voice reference</b>
+          <select id="liveRefSel" aria-label="How much of the voice sample Live compares against">
+            <option value="full">Full (15 s)</option>
+            <option value="medium">Medium (10 s)</option>
+            <option value="short">Short (6 s, fastest)</option>
+          </select>
+          <span class="muted small">Live only. The engine compares every phrase with this much of the voice sample: shorter is faster, but can match the voice a little less.</span>
+        </div>
+        <p class="muted small" id="latStages"></p>
+        <div class="note warn" id="vramNote" hidden></div>
       </div>
       <div class="engine-panel" id="enginePanel">
         <div class="engine-head">
@@ -236,6 +247,19 @@
           <span class="muted" id="engineReason"></span>
         </div>
         <div class="note info" id="engineNotice" hidden></div>
+        <div class="device-box" id="deviceBox">
+          <div class="vc-row">
+            <b>Processing device</b>
+            <select id="deviceSel" aria-label="Processing device"><option value="auto">Auto (best)</option></select>
+            <span class="muted small" id="deviceNote"></span>
+          </div>
+          <div class="vc-row">
+            <b>GPU preset</b>
+            <select id="tierSel" aria-label="GPU preset"><option value="auto">Auto</option></select>
+            <button type="button" class="btn small" id="tierApply">Apply recommended live settings</button>
+          </div>
+          <p class="muted small" id="tierNote"></p>
+        </div>
         <div class="engine-install" id="engineInstall" hidden>
           <div class="muted" id="engineStep"></div>
           <div class="eprog"><div class="ebar" id="engineBar"></div></div>
@@ -346,6 +370,50 @@
       <p id="confirmText"></p>
       <div class="dlg-actions"><button class="btn" value="cancel">Cancel</button><button class="btn danger" value="ok" id="confirmOk">Delete</button></div>
     </form>
+  </dialog>
+
+  <dialog id="trainDlg" class="train-dlg">
+    <h3>Train this voice: <span id="trName"></span></h3>
+    <p class="muted small">Fine-tunes the Seed-VC model on this character's clean audio so the voice matches more closely. Runs on your NVIDIA GPU (about 5-20 minutes). While it trains, Live and test clips use FreeVC.</p>
+    <div class="note error" id="trUnavailable" hidden></div>
+    <div id="trData" class="tr-data"></div>
+    <div class="vc-row">
+      <label class="btn small" for="trClipInput">+ Add clips</label>
+      <input type="file" id="trClipInput" accept="audio/*,video/*,.wav,.mp3,.m4a,.ogg,.flac,.opus,.webm,.mp4" multiple hidden>
+      <span class="muted small" id="trClipMsg">More clean speech of the same character (no music) = a closer match. 1-10 minutes in total works best.</span>
+    </div>
+    <div class="vc-row">
+      <b>Length</b>
+      <select id="trPreset"></select>
+    </div>
+    <div id="trProgressBox" hidden>
+      <div class="eprog"><div class="ebar" id="trBar"></div></div>
+      <p id="trStatus" class="small"></p>
+    </div>
+    <div class="note error" id="trError" hidden></div>
+    <div id="trModel" class="tr-model"></div>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" id="trDiscard" hidden>Discard progress</button>
+      <button type="button" class="btn danger" id="trCancel" hidden>Cancel training</button>
+      <button type="button" class="btn primary" id="trStart">Start training</button>
+      <button type="button" class="btn" id="trClose">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="exportDlg">
+    <h3>Export voice: <span id="exName"></span></h3>
+    <p class="muted small">Makes a zip with a clean 10-20 s reference (24 kHz WAV) ready for Chatterbox and other voice-cloning tools, plus a README with a short example and tips.</p>
+    <label class="lbl" for="exFolder">Save to folder</label>
+    <input type="text" id="exFolder" class="ex-folder" spellcheck="false">
+    <label class="ex-opt" id="exModelRow"><input type="checkbox" id="exModel"> Include trained Seed-VC model <span class="muted small" id="exModelNote"></span></label>
+    <p class="small" id="exResult"></p>
+    <div class="note error" id="exError" hidden></div>
+    <div class="dlg-actions">
+      <a class="btn" id="exDownload" hidden download>Download</a>
+      <button type="button" class="btn" id="exReveal" hidden>Show in folder</button>
+      <button type="button" class="btn primary" id="exGo">Export</button>
+      <button type="button" class="btn" id="exClose">Close</button>
+    </div>
   </dialog>
 
   <footer class="foot">

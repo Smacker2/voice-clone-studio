@@ -28,7 +28,9 @@ import audio_out
 import discord_plugin
 import pitch
 import refprep
+import exporter
 import seedvc_engine
+import voice_trainer as trainer
 import updater
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -87,6 +89,7 @@ def ffmpeg_ok() -> bool:
 router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
 discord_plugin.set_router(router)
 ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT))
+TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES)
 import atexit  # noqa: E402
 atexit.register(ENGINES.worker.stop)
 if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment with
@@ -587,6 +590,12 @@ def voices_list():
             pub["ref_quality"] = refprep.quality_info(VOICES / m["id"] / "ref.wav")
         except Exception:  # noqa: BLE001
             pub["ref_quality"] = None
+        try:
+            pub["trained"] = TRAINER.model_info(m["id"])
+            st = TRAINER.state(m["id"])
+            pub["training"] = {"status": st.get("status"), "step": st.get("step"), "total": st.get("total")}
+        except Exception:  # noqa: BLE001
+            pub["trained"], pub["training"] = None, None
         out.append(pub)
     return {"voices": out, "active": get_active()}
 
@@ -605,6 +614,10 @@ def voices_rename(vid: str, req: RenameReq):
 def voices_delete(vid: str):
     with _cat_lock:
         voice_ref(vid)
+        try:
+            TRAINER.forget(vid)  # its training clips and trained model go with it
+        except Exception:  # noqa: BLE001
+            pass
         shutil.rmtree(_vdir(vid))
         if get_active() is None:
             rest = list_voices()
@@ -801,14 +814,15 @@ def convert_phrase(audio16k: np.ndarray, target_wav: Path):
 
 
 def _seedvc_convert(audio16k: np.ndarray, target_wav: Path, purpose: str, steps: int | None = None,
-                    semitones: float = 0.0):
+                    semitones: float = 0.0, checkpoint: Path | None = None):
     import soundfile as sf
     tag = uuid.uuid4().hex[:8]
     src = TMP / f"svc_in_{tag}.wav"
     out = TMP / f"svc_out_{tag}.wav"
     try:
         sf.write(str(src), audio16k, LIVE_IN_SR, subtype="PCM_16")
-        res = ENGINES.convert(str(src), str(target_wav), str(out), purpose=purpose, steps=steps, semitones=semitones)
+        res = ENGINES.convert(str(src), str(target_wav), str(out), purpose=purpose, steps=steps, semitones=semitones,
+                              checkpoint=str(checkpoint) if checkpoint else None)
         y, sr = sf.read(str(out), dtype="float32", always_2d=True)
     finally:
         src.unlink(missing_ok=True)
@@ -878,6 +892,18 @@ def convert_audio(audio16k: np.ndarray, target_wav: Path, purpose: str = "live",
     if engine is None:
         r = ENGINES.resolve(start_install=True)
         engine, notice = r["engine"], r["notice"]
+    vid = Path(target_wav).parent.name
+    ckpt = None
+    if engine == "seedvc":
+        if TRAINER.busy():
+            # training needs the whole GPU (8 GB cards cannot hold both), so Seed-VC waits until it finishes
+            engine = "freevc"
+            notice = "A voice is training on the GPU, so FreeVC is used until training finishes (or you cancel it)."
+        else:
+            try:
+                ckpt = TRAINER.active_checkpoint(vid)
+            except Exception:  # noqa: BLE001
+                ckpt = None
     cfg = ENGINES.settings.get()
     quality = cfg["live_quality"] if purpose == "live" else cfg["test_quality"]
     steps = (seedvc_engine.LIVE_QUALITY_STEPS if purpose == "live" else seedvc_engine.TEST_QUALITY_STEPS)[quality]
@@ -890,11 +916,16 @@ def convert_audio(audio16k: np.ndarray, target_wav: Path, purpose: str = "live",
     t0 = time.time()
     if engine == "seedvc":
         try:
-            pcm, sr, res = _seedvc_convert(audio16k, ref, purpose, steps, plan["shift"] if plan["applied"] else 0.0)
+            pcm, sr, res = _seedvc_convert(audio16k, ref, purpose, steps, plan["shift"] if plan["applied"] else 0.0, ckpt)
             ENGINES.last_engine, ENGINES.last_notice = "seedvc", None
-            return pcm, sr, {"engine": "seedvc", "engine_label": "Seed-VC", "notice": None,
+            note = None
+            if res.get("checkpoint_error"):
+                note = f"The trained model for this voice could not be loaded ({res['checkpoint_error']}), so the base model was used."
+            return pcm, sr, {"engine": "seedvc", "engine_label": "Seed-VC", "notice": note,
                              "engine_seconds": res.get("seconds"), "pitch": plan, "steps": steps, "quality": quality,
-                             "convert_s": round(time.time() - t0, 3), "phrase_s": round(phrase_s, 2)}
+                             "convert_s": round(time.time() - t0, 3), "phrase_s": round(phrase_s, 2),
+                             "timings": res.get("timings"), "trained": bool(res.get("trained")),
+                             "vram_free_mb": res.get("vram_free_mb"), "vram_total_mb": res.get("vram_total_mb")}
         except seedvc_engine.WorkerError as e:
             notice = f"Seed-VC failed ({e}). Used FreeVC for this clip."
             plan = _pitch_plan(audio16k, target_f0, cfg, None, "freevc") if plan["applied"] else plan
@@ -1021,6 +1052,8 @@ async def live_test_convert(rid: str, req: TestConvertReq):
         "pitch": info.get("pitch"),
         "steps": info.get("steps"),
         "quality": info.get("quality"),
+        "trained": info.get("trained"),
+        "timings": info.get("timings"),
     }
 
 
@@ -1076,7 +1109,9 @@ async def ws_live(ws: WebSocket):
                                 "sr": sr, "delivered": delivered, "bytes": int(pcm.nbytes),
                                 "engine": info["engine"], "notice": info.get("notice"),
                                 "pitch": info.get("pitch"), "steps": info.get("steps"), "quality": info.get("quality"),
-                                "phrase_s": info.get("phrase_s"), "convert_s": info.get("convert_s")})
+                                "phrase_s": info.get("phrase_s"), "convert_s": info.get("convert_s"),
+                                "timings": info.get("timings"), "trained": info.get("trained"),
+                                "vram_free_mb": info.get("vram_free_mb"), "vram_total_mb": info.get("vram_total_mb")})
             await ws.send_bytes(pcm.tobytes())
             # latency watch: the first phrase is skipped (GPU warm-up); a sustained ratio above 1 means the
             # converter cannot keep up with speech, so suggest the next faster preset
@@ -1192,6 +1227,9 @@ class VoiceSettingsReq(BaseModel):
     pitch_manual: float | None = None
     live_quality: str | None = None
     test_quality: str | None = None
+    live_ref: str | None = None
+    device: str | None = None
+    tier: str | None = None
 
 
 @app.get("/api/voice-settings")
@@ -1206,7 +1244,226 @@ def voice_settings_post(req: VoiceSettingsReq):
         ENGINES.settings.update(req.model_dump(exclude_none=True))
     except ValueError as e:
         raise HTTPException(400, str(e))
+    try:
+        ENGINES.apply_device()  # a new device restarts the warm worker on the next phrase
+    except Exception:  # noqa: BLE001
+        pass
     return ENGINES.settings.public()
+
+
+# ------------------------------------------------------------------ 1.4.0: Settings - device and GPU tier
+@app.get("/api/devices")
+def devices_get():
+    try:
+        g = ENGINES.gpu()
+    except Exception as e:  # noqa: BLE001
+        g = {"present": False, "gpus": [], "error": str(e)}
+    return {"devices": seedvc_engine.device_choices(g), "selected": ENGINES.settings.get().get("device", "auto"),
+            "pick": ENGINES._pub_pick(), "tier": ENGINES.tier(),
+            "tiers": {k: dict(seedvc_engine.TIERS[k]) for k in seedvc_engine.TIER_ORDER},
+            "detect_error": g.get("error"), "worker": ENGINES.worker.public()}
+
+
+@app.post("/api/devices/apply-tier")
+def devices_apply_tier():
+    """Apply the tier's recommended live quality and reference length."""
+    t = ENGINES.tier()
+    ENGINES.settings.update({"live_quality": t["live_quality"], "live_ref": t["live_ref"]})
+    return ENGINES.settings.public()
+
+
+# ------------------------------------------------------------------ 1.4.0: Export voice (Chatterbox and others)
+EXPORTS: dict[str, Path] = {}   # zips made this session (the only ones the download endpoint serves)
+
+
+def default_export_folder() -> Path:
+    d = Path.home() / "Downloads"
+    if d.is_dir():
+        return d
+    d = DATA / "exports"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class ExportReq(BaseModel):
+    include_model: bool = False
+    folder: str | None = None
+
+
+@app.get("/api/export/folder")
+def export_folder():
+    return {"folder": str(default_export_folder())}
+
+
+@app.post("/api/voices/{vid}/export")
+def voice_export(vid: str, req: ExportReq):
+    ref = voice_ref(vid)
+    meta = _read_meta(vid) or {"id": vid, "name": vid}
+    folder = Path(req.folder).expanduser() if req.folder and req.folder.strip() else default_export_folder()
+    if not folder.is_absolute() or not folder.is_dir():
+        raise HTTPException(400, "That folder doesn't exist. Choose an existing folder (for example your Downloads folder).")
+    model_dir = TRAINER.mdir(vid)
+    if req.include_model and TRAINER.model_info(vid) is None:
+        raise HTTPException(400, "This voice has no trained Seed-VC model to include.")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = folder / f"PhantomVoices-{exporter.safe_name(meta.get('name'))}-{stamp}.zip"
+    try:
+        res = exporter.build_export(meta, ref.parent, out, updater.read_version(_version_root()), model_dir=model_dir,
+                                    include_model=req.include_model, hf_cache=ENGINES.p.hf, commit=seedvc_engine.SEEDVC_COMMIT)
+    except OSError as e:
+        raise HTTPException(500, f"Could not write the export: {e}")
+    EXPORTS[res["name"]] = Path(res["path"])
+    return {**res, "url": f"/api/exports/{res['name']}", "folder": str(folder)}
+
+
+@app.get("/api/exports/{name}")
+def export_download(name: str):
+    p = EXPORTS.get(name)
+    if not p or not p.is_file():
+        raise HTTPException(404, "Export not found. Export the voice again.")
+    return FileResponse(p, media_type="application/zip", filename=name)
+
+
+@app.post("/api/exports/{name}/reveal")
+def export_reveal(name: str, request: Request):
+    p = EXPORTS.get(name)
+    if not p or not p.is_file():
+        raise HTTPException(404, "Export not found.")
+    if not _client_is_local(request):
+        raise HTTPException(403, "Only from this computer.")
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", str(p)], **seedvc_engine._popen_kw())
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p.parent)])
+    except OSError as e:
+        raise HTTPException(500, f"Could not open the folder: {e}")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ 1.4.0: Train this voice
+MAX_TRAIN_CLIP_S = 10 * 60
+
+
+class TrainStartReq(BaseModel):
+    preset: str = trainer.DEFAULT_PRESET
+    resume: bool = False
+
+
+class TrainedUseReq(BaseModel):
+    use: bool
+
+
+@app.get("/api/training")
+def training_summary():
+    return {**TRAINER.summary(), "voices": {m["id"]: TRAINER.public(m["id"]) for m in list_voices()}}
+
+
+@app.get("/api/voices/{vid}/training")
+def training_get(vid: str):
+    voice_ref(vid)
+    return {**TRAINER.public(vid), **TRAINER.summary()}
+
+
+@app.post("/api/voices/{vid}/training/start")
+def training_start(vid: str, req: TrainStartReq):
+    voice_ref(vid)
+    try:
+        TRAINER.start(vid, req.preset, resume=req.resume)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return training_get(vid)
+
+
+@app.post("/api/voices/{vid}/training/cancel")
+def training_cancel(vid: str):
+    voice_ref(vid)
+    TRAINER.cancel(vid)
+    return training_get(vid)
+
+
+@app.post("/api/voices/{vid}/training/discard")
+def training_discard(vid: str):
+    voice_ref(vid)
+    try:
+        TRAINER.discard_progress(vid)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return training_get(vid)
+
+
+@app.post("/api/voices/{vid}/training/clips")
+async def training_clip_add(vid: str, file: UploadFile = File(...)):
+    """Add an extra audio (or video) clip of this character for training: mono 22.05 kHz, up to 10 minutes."""
+    voice_ref(vid)
+    if not ffmpeg_ok():
+        raise HTTPException(500, FFMPEG_MISSING)
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in AUDIO_EXTS | VIDEO_EXTS:
+        raise HTTPException(400, f"Unsupported file type '{ext or '(none)'}'.")
+    cleanup_old(TMP)
+    tag = uuid.uuid4().hex[:12]
+    src = TMP / f"{tag}_trainsrc{ext}"
+    dest = TMP / f"{tag}_train.wav"
+    size = 0
+    with src.open("wb") as out:
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_UPLOAD_MB * 1024 * 1024:
+                out.close(); src.unlink(missing_ok=True)
+                raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
+            out.write(chunk)
+
+    def work():
+        try:
+            info = probe(src)
+            if not info["has_audio"]:
+                raise HTTPException(400, "No audio was found in this file.")
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-map", "0:a:0", "-t", str(MAX_TRAIN_CLIP_S),
+                                "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(dest)], capture_output=True, text=True)
+            if r.returncode != 0 or not dest.exists():
+                raise HTTPException(400, "Audio extraction failed: " + (r.stderr.strip().splitlines() or ["unknown ffmpeg error"])[-1])
+            if wav_duration(dest) < 1.0:
+                raise HTTPException(400, "That clip is shorter than 1 second.")
+            try:
+                return TRAINER.add_clip(vid, dest, file.filename)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        finally:
+            src.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
+    clip = await run_in_threadpool(work)
+    return {"clip": clip, **training_get(vid)}
+
+
+@app.delete("/api/voices/{vid}/training/clips/{cid}")
+def training_clip_delete(vid: str, cid: str):
+    voice_ref(vid)
+    if not TRAINER.delete_clip(vid, cid):
+        raise HTTPException(404, "Clip not found.")
+    return training_get(vid)
+
+
+@app.post("/api/voices/{vid}/trained")
+def trained_use(vid: str, req: TrainedUseReq):
+    voice_ref(vid)
+    if TRAINER.set_use(vid, req.use) is None:
+        raise HTTPException(404, "This voice has no trained model.")
+    return training_get(vid)
+
+
+@app.delete("/api/voices/{vid}/trained")
+def trained_delete(vid: str):
+    voice_ref(vid)
+    if not TRAINER.delete_model(vid):
+        raise HTTPException(404, "This voice has no trained model.")
+    return training_get(vid)
 
 
 @app.get("/api/engine/log")

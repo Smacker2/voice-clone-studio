@@ -77,6 +77,19 @@ HF_FILES = [
      "sha256": "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b"},
 ]
 
+# Extra files for "Train this voice" (1.4.0), fetched on the first training run (~234 MB). Same files and
+# repos as Seed-VC's own train.py: the OpenVoice V2 tone-colour converter and Seed-VC's speaker database.
+TRAIN_HF_FILES = [
+    {"key": "openvoice_ckpt", "repo": "myshell-ai/OpenVoiceV2", "revision": "f36e7edfe1684461a8343844af60babc2efbb727",
+     "file": "converter/checkpoint.pth", "size": 131320490,
+     "sha256": "9652c27e92b6b2a91632590ac9962ef7ae2b712e5c5b7f4c34ec55ee2b37ab9e"},
+    {"key": "openvoice_config", "repo": "myshell-ai/OpenVoiceV2", "revision": "f36e7edfe1684461a8343844af60babc2efbb727",
+     "file": "converter/config.json", "size": 838, "sha256": None},
+    {"key": "se_db", "repo": "Plachta/Seed-VC", "revision": "257283f9f41585055e8f858fba4fd044e5caed6e",
+     "file": "se_db.pt", "size": 102405286,
+     "sha256": "a76e1ad4fac609cfa1a5198bf789427c5e7822d656fab1ffed6cd80fc0d381b7"},
+]
+
 ALLOWED_HOSTS = {"github.com", "codeload.github.com", "huggingface.co", "download.pytorch.org",
                  "pypi.org", "files.pythonhosted.org"}
 
@@ -92,7 +105,29 @@ QUALITY_LABELS = {"fast": "Fast", "balanced": "Balanced", "best": "Best", "max":
 SHIFT_METHOD = "resample"
 MAX_PITCH_SHIFT = 12.0
 
-VOICE_SETTINGS_DEFAULTS = {"pitch_mode": "auto", "pitch_manual": 0.0, "live_quality": "balanced", "test_quality": "max"}
+# Live reference length (1.4.0). The reference is fed to the model as a prompt in front of every phrase, so
+# it is most of the work per diffusion step: on CPU, 15 s -> 8 s nearly halved the diffusion time. "full" is
+# the pre-1.4.0 behaviour and stays the default; shorter is faster but can match the voice a little less.
+LIVE_REF_S = {"full": 15.0, "medium": 10.0, "short": 6.0}
+LIVE_REF_LABELS = {"full": "Full (15 s)", "medium": "Medium (10 s)", "short": "Short (6 s, fastest)"}
+
+VOICE_SETTINGS_DEFAULTS = {"pitch_mode": "auto", "pitch_manual": 0.0, "live_quality": "balanced", "test_quality": "max",
+                           "live_ref": "full", "device": "auto", "tier": "auto"}
+
+# GPU tiers (1.4.0): picked from the card's memory, shown in Settings, can be overridden.
+# live_quality / live_ref are only applied when the user presses "Apply" (they are recommendations);
+# train_batch / train_accum are what "Train this voice" uses (effective batch = batch x accumulation).
+TIERS = {
+    "cpu":    {"label": "CPU only", "live_quality": "fast", "live_ref": "short", "train_batch": 0, "train_accum": 0,
+               "note": "No usable NVIDIA GPU: Seed-VC is far slower than real time and training is not available."},
+    "small":  {"label": "Up to 6 GB", "live_quality": "fast", "live_ref": "medium", "train_batch": 1, "train_accum": 4,
+               "note": "Small card: Fast live preset, training with batch 1 x 4 accumulation."},
+    "medium": {"label": "8 GB class", "live_quality": "balanced", "live_ref": "medium", "train_batch": 1, "train_accum": 2,
+               "note": "8 GB card (e.g. RTX 2070 Super / 3060 Ti / 4060): Balanced live, 10 s reference, training batch 1 x 2."},
+    "large":  {"label": "12 GB or more", "live_quality": "best", "live_ref": "full", "train_batch": 2, "train_accum": 1,
+               "note": "12 GB or more: Best live preset, full reference, training batch 2."},
+}
+TIER_ORDER = ("cpu", "small", "medium", "large")
 
 ENGINE_CHOICES = ("auto", "seedvc", "freevc")
 ENGINE_LABELS = {"seedvc": "Seed-VC", "freevc": "FreeVC"}
@@ -178,6 +213,90 @@ def detect_nvidia(runner=None) -> dict:
         return {"present": bool(gpus), "gpus": gpus, "error": None if gpus else "nvidia-smi listed no GPUs"}
     except Exception as e:  # noqa: BLE001
         return {"present": False, "gpus": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def gpu_tier(g: dict | None) -> str:
+    """Tier key for one GPU entry from parse_nvidia_smi (None = no GPU)."""
+    if not g:
+        return "cpu"
+    mem = g.get("memory_mb")
+    cap = g.get("compute_cap")
+    if cap is not None and cap < 5.0:
+        return "cpu"
+    if not mem:
+        return "medium"
+    if mem <= 6500:
+        return "small"
+    if mem < 11000:
+        return "medium"
+    return "large"
+
+
+def precision_for(g: dict | None, purpose: str = "infer") -> str:
+    """fp16 on Turing (7.x) and newer for inference; bf16 only for training on Ampere (8.0) and newer;
+    fp32 on Pascal and older (no fp16 tensor cores) and on the CPU."""
+    if not g:
+        return "fp32"
+    cap = g.get("compute_cap")
+    if cap is None:
+        return "fp16"
+    if cap < 7.0:
+        return "fp32"
+    if purpose == "train" and cap >= 8.0:
+        return "bf16"
+    return "fp16"
+
+
+def device_choices(gpu: dict | None) -> list[dict]:
+    """Choices for the Settings device menu: Auto, every NVIDIA GPU (nvidia-smi / PCI order), CPU."""
+    out = [{"id": "auto", "label": "Auto (best)"}]
+    for i, g in enumerate((gpu or {}).get("gpus") or []):
+        mem = g.get("memory_mb")
+        cap = g.get("compute_cap")
+        bits = [f"GPU {i}: {g.get('name') or 'NVIDIA GPU'}"]
+        if mem:
+            bits.append(f"{mem / 1024:.0f} GB")
+        if cap is not None:
+            bits.append(f"compute {cap:g}")
+        out.append({"id": f"cuda:{i}", "label": " - ".join(bits), "index": i, "name": g.get("name"),
+                    "memory_mb": mem, "compute_cap": cap, "tier": gpu_tier(g), "precision": precision_for(g)})
+    out.append({"id": "cpu", "label": "CPU (very slow)"})
+    return out
+
+
+def pick_device(pref: str, gpu: dict | None) -> dict:
+    """Resolve the device setting. Returns {"device": "cuda"|"cpu"|"auto", "index", "gpu", "id", "note"}.
+    Never raises; if detection failed, "auto" leaves the choice to PyTorch inside the worker."""
+    gpus = list((gpu or {}).get("gpus") or [])
+    note = None
+    if pref == "cpu":
+        return {"device": "cpu", "index": None, "gpu": None, "id": "cpu", "note": None}
+    if isinstance(pref, str) and pref.startswith("cuda:"):
+        try:
+            i = int(pref.split(":", 1)[1])
+        except ValueError:
+            i = -1
+        if 0 <= i < len(gpus):
+            return {"device": "cuda", "index": i, "gpu": gpus[i], "id": pref, "note": None}
+        note = f"The chosen GPU ({pref}) was not found, so the best available device is used."
+    if not gpus:
+        return {"device": "auto", "index": None, "gpu": None, "id": "auto",
+                "note": note or ("No NVIDIA GPU was detected." if gpu is not None else None)}
+    best = max(range(len(gpus)), key=lambda k: ((gpus[k].get("memory_mb") or 0), -k))
+    return {"device": "cuda", "index": best, "gpu": gpus[best], "id": f"cuda:{best}", "note": note}
+
+
+def launch_env(pick: dict) -> tuple[dict, str]:
+    """Environment overrides and --device value for a Seed-VC child process (worker or trainer).
+    The chosen card is the only one the child sees, numbered like nvidia-smi (PCI order)."""
+    env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    if pick.get("device") == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        return env, "cpu"
+    if pick.get("device") == "cuda" and pick.get("index") is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(int(pick["index"]))
+        return env, "cuda"
+    return env, "auto"
 
 
 def choose_torch(gpu: dict) -> dict:
@@ -548,6 +667,7 @@ class Worker:
         self._lock = threading.Lock()
         self._lines: "queue.Queue[str | None]" = queue.Queue()
         self._next_id = 0
+        self.launch = {"env": {}, "device": "auto", "precision": "fp16"}  # set by EngineManager.apply_device()
 
     def public(self) -> dict:
         return {"status": self.status, "error": self.error, **{k: v for k, v in self.info.items() if k != "event"}}
@@ -600,7 +720,11 @@ class Worker:
         env.pop("PYTHONHOME", None)
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         env["TQDM_DISABLE"] = "1"
-        cmd = [str(self.p.venv_python), str(self.p.worker_script), "--src", str(self.p.src), "--hf-cache", str(self.p.hf)]
+        env.update(self.launch.get("env") or {})
+        cmd = [str(self.p.venv_python), str(self.p.worker_script), "--src", str(self.p.src), "--hf-cache", str(self.p.hf),
+               "--device", str(self.launch.get("device") or "auto")]
+        if self.launch.get("precision") == "fp32":
+            cmd.append("--no-fp16")
         try:
             self.proc = self.popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf, text=True,
                                    encoding="utf-8", errors="replace", bufsize=1, env=env, **_popen_kw())
@@ -697,6 +821,12 @@ class VoiceSettings:
             out["live_quality"] = d["live_quality"]
         if d.get("test_quality") in TEST_QUALITY_STEPS:
             out["test_quality"] = d["test_quality"]
+        if d.get("live_ref") in LIVE_REF_S:
+            out["live_ref"] = d["live_ref"]
+        if valid_device_pref(d.get("device")):
+            out["device"] = d["device"]
+        if d.get("tier") == "auto" or d.get("tier") in TIERS:
+            out["tier"] = d["tier"]
         return out
 
     def get(self) -> dict:
@@ -720,6 +850,12 @@ class VoiceSettings:
                 raise ValueError("live_quality must be fast, balanced or best")
             if k == "test_quality" and v not in TEST_QUALITY_STEPS:
                 raise ValueError("test_quality must be balanced, best or max")
+            if k == "live_ref" and v not in LIVE_REF_S:
+                raise ValueError("live_ref must be full, medium or short")
+            if k == "device" and not valid_device_pref(v):
+                raise ValueError("device must be auto, cpu or cuda:<number>")
+            if k == "tier" and v != "auto" and v not in TIERS:
+                raise ValueError("tier must be auto, cpu, small, medium or large")
             if k == "pitch_manual":
                 try:
                     f = float(v)
@@ -742,7 +878,12 @@ class VoiceSettings:
 
     def public(self) -> dict:
         return {**self.get(), "live_steps": dict(LIVE_QUALITY_STEPS), "test_steps": dict(TEST_QUALITY_STEPS),
-                "labels": dict(QUALITY_LABELS), "max_shift": MAX_PITCH_SHIFT}
+                "labels": dict(QUALITY_LABELS), "max_shift": MAX_PITCH_SHIFT,
+                "live_ref_s": dict(LIVE_REF_S), "live_ref_labels": dict(LIVE_REF_LABELS)}
+
+
+def valid_device_pref(v) -> bool:
+    return isinstance(v, str) and (v in ("auto", "cpu") or bool(re.fullmatch(r"cuda:\d{1,2}", v)))
 
 
 def suggest_lower_quality(current: str, recent_ratios: list[float], min_phrases: int = 3, limit: float = 1.0):
@@ -855,8 +996,41 @@ class EngineManager:
             self.installer.start()
         return self.resolve()
 
+    # ---- device / tier (1.4.0)
+    def device_pick(self) -> dict:
+        try:
+            return pick_device(self.settings.get().get("device", "auto"), self.gpu())
+        except Exception as e:  # noqa: BLE001  (detection must never break conversion)
+            return {"device": "auto", "index": None, "gpu": None, "id": "auto", "note": f"Device detection failed ({e})."}
+
+    def tier(self) -> dict:
+        pick = self.device_pick()
+        auto = "cpu" if pick["device"] == "cpu" else gpu_tier(pick.get("gpu")) if pick.get("gpu") else (
+            "medium" if pick["device"] == "auto" and self.gpu().get("present") else "cpu")
+        chosen = self.settings.get().get("tier", "auto")
+        key = auto if chosen == "auto" else chosen
+        g = pick.get("gpu")
+        return {"key": key, "auto": auto, "override": chosen != "auto", **TIERS[key],
+                "precision": "fp32" if pick["device"] == "cpu" else precision_for(g) if g else "fp16",
+                "train_precision": "fp32" if pick["device"] == "cpu" else precision_for(g, "train") if g else "fp16"}
+
+    def apply_device(self) -> dict:
+        """Point the worker at the chosen device; restarts it (on the next request) if the choice changed."""
+        pick = self.device_pick()
+        env, dev = launch_env(pick)
+        prec = "fp32" if dev == "cpu" else (precision_for(pick["gpu"]) if pick.get("gpu") else "fp16")
+        launch = {"env": env, "device": dev, "precision": prec}
+        w = self.worker
+        if getattr(w, "launch", None) != launch:
+            changed = getattr(w, "launch", None) is not None and getattr(w, "status", "stopped") != "stopped"
+            w.launch = launch
+            if changed:
+                w.stop()
+        return pick
+
     def warm(self) -> dict:
         """Start (or reuse) the worker. Raises WorkerError on failure."""
+        self.apply_device()
         try:
             info = self.worker.start()
             return info
@@ -866,8 +1040,13 @@ class EngineManager:
             raise
 
     def convert(self, source: str, target: str, out: str, purpose: str = "live", steps: int | None = None,
-                semitones: float = 0.0) -> dict:
+                semitones: float = 0.0, checkpoint: str | None = None) -> dict:
+        self.apply_device()
         params = dict(LIVE_PARAMS if purpose == "live" else TEST_PARAMS)
+        if purpose == "live":
+            params["max_ref_s"] = LIVE_REF_S.get(self.settings.get().get("live_ref", "full"), LIVE_PARAMS["max_ref_s"])
+        if checkpoint:
+            params["checkpoint"] = str(checkpoint)
         if steps:
             params["diffusion_steps"] = int(steps)
         if semitones and abs(semitones) >= 0.05:
@@ -882,6 +1061,9 @@ class EngineManager:
             self.last_error = str(e)
             raise
 
+    def _pub_pick(self) -> dict:
+        return _pub_pick_impl(self.device_pick())
+
     def public(self) -> dict:
         r = self.resolve(start_install=False)
         g = self.gpu()
@@ -894,9 +1076,17 @@ class EngineManager:
             "install": self.installer.public(), "worker": self.worker.public(),
             "last_error": self.last_error, "fails": self.fails,
             "settings": self.settings.public(),
+            "devices": device_choices(g), "device": self._pub_pick(), "tier": self.tier(),
+            "tiers": {k: dict(TIERS[k]) for k in TIER_ORDER},
             "seedvc": {"commit": SEEDVC_COMMIT, "license": SEEDVC_LICENSE, "torch": TORCH_VERSION,
                        "live": LIVE_PARAMS, "test": TEST_PARAMS},
         }
+
+
+def _pub_pick_impl(pick: dict) -> dict:
+    g = pick.get("gpu") or {}
+    return {"id": pick.get("id"), "device": pick.get("device"), "index": pick.get("index"), "name": g.get("name"),
+            "memory_mb": g.get("memory_mb"), "compute_cap": g.get("compute_cap"), "note": pick.get("note")}
 
 
 def tail(path: Path, lines: int = 200) -> str:

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-PREP_VERSION = 2
+PREP_VERSION = 3          # 3: noise-gated recordings (game voice files) are no longer split at their silent pauses
 FRAME_S = 0.02
 MAX_S = 25.0
 SINGLE_MIN_S = 15.0       # a single take at least this long beats stitching
@@ -29,7 +29,10 @@ SHORT_WARN_S = 8.0        # below this the reference is "too short"
 MIN_GOOD_S = 3.0
 GAP_KEEP_S = 0.25         # pauses longer than this are shortened to this when stitching
 PAD_S = 0.06
-HARD_GAP_S = 0.16         # digital silence this long = a join between clips
+HARD_GAP_S = 0.16         # digital silence this long = a join between clips (unless the file is noise-gated)
+GATE_MIN_GAPS = 3         # noise-gated file: at least this many digital-silence pauses ...
+GATE_SHARE = 0.6          # ... making up at least this share of the pauses of 0.3 s or more
+GATE_PAUSE_S = 0.3
 LONG_PAUSE_S = 2.5        # a pause this long ends a take (digital-silence joins always do)
 SQUEEZE_OVER_S = 1.0      # inside one take, pauses longer than this ...
 SQUEEZE_TO_S = 0.6        # ... are shortened to this
@@ -229,6 +232,30 @@ def _score(m: dict, dur: float, max_s: float) -> float:
     return 0.30 * sp + 0.30 * snr + 0.15 * clip + 0.10 * steady + 0.15 * length
 
 
+def is_noise_gated(rms: np.ndarray, mask: np.ndarray) -> bool:
+    """True for one continuous recording whose pauses were noise-gated to digital silence (typical for game
+    voice files), as opposed to separate clips joined with digital silence.
+
+    In joined clips the pauses inside each clip still carry room noise and only the joins are digitally silent.
+    In a gated recording (nearly) every pause between sentences drops to digital silence. So: at least
+    GATE_MIN_GAPS digital-silence pauses, and they make up at least GATE_SHARE of all inner pauses of
+    GATE_PAUSE_S or more (leading and trailing silence are not counted)."""
+    n = min(len(rms), len(mask))
+    if n == 0 or not mask[:n].any():
+        return False
+    digital = rms[:n] < 1e-4
+    runs = [(a, b) for a, b, v in _runs(mask[:n]) if not v]
+    inner = [(a, b) for a, b in runs if a > 0 and b < n and (b - a) * FRAME_S >= GATE_PAUSE_S]
+    if len(inner) < GATE_MIN_GAPS:
+        return False
+    min_hard = int(HARD_GAP_S / FRAME_S)
+    gated = 0
+    for a, b in inner:
+        if any(v and (e - s0) >= min_hard for s0, e, v in _runs(digital[a:b])):
+            gated += 1
+    return gated >= GATE_MIN_GAPS and gated / len(inner) >= GATE_SHARE
+
+
 def find_takes(y: np.ndarray, sr: int, mask: np.ndarray, hop: int) -> list[tuple[int, int]]:
     """Frame ranges (start, end) of continuous takes. Boundaries: digital-silence gaps and long pauses."""
     rms, _ = _frames_rms(y, sr)
@@ -238,9 +265,10 @@ def find_takes(y: np.ndarray, sr: int, mask: np.ndarray, hop: int) -> list[tuple
     digital = rms[:n] < 1e-4
     cut = np.zeros(n, bool)
     min_hard = int(HARD_GAP_S / FRAME_S)
-    for a, b, v in _runs(digital):
-        if v and (b - a) >= min_hard:
-            cut[a:b] = True
+    if not is_noise_gated(rms[:n], mask[:n]):
+        for a, b, v in _runs(digital):
+            if v and (b - a) >= min_hard:
+                cut[a:b] = True
     min_long = int(LONG_PAUSE_S / FRAME_S)
     for a, b, v in _runs(~mask[:n]):
         if v and (b - a) >= min_long:
@@ -388,6 +416,9 @@ def prepare_array(y: np.ndarray, sr: int, max_s: float = MAX_S) -> tuple[np.ndar
         return o, info
 
     takes = find_takes(y, sr, mask, hop)
+    rms_all, _ = _frames_rms(y, sr)
+    if is_noise_gated(rms_all, mask):
+        base["gated"] = True
     prepared_takes = []
     for t in takes:
         ty, tm = squeeze_pauses(y[t[0] * hop: t[1] * hop], sr, mask[t[0]:t[1]], hop)
@@ -480,7 +511,7 @@ def quality_info(ref: Path, max_s: float = MAX_S) -> dict | None:
     if not d:
         return None
     keys = ("mode", "takes", "original_s", "prepared_s", "speech_s", "snr_db", "clip_pct", "level_std_db",
-            "warnings", "grade", "guidance", "f0_hz", "algo", "note", "tonal_db")
+            "warnings", "grade", "guidance", "f0_hz", "algo", "note", "tonal_db", "gated")
     return {k: d.get(k) for k in keys if k in d}
 
 

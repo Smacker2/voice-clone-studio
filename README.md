@@ -144,6 +144,68 @@ old behaviour). The Live tab shows how long each phrase took to convert versus h
 slower than speaking for several phrases in a row, it suggests the next faster preset (you decide). The test clip
 keeps 30 steps by default, selectable (12 / 25 / 30). Settings are saved in `data/voice-settings.json`.
 
+**Speed and device (1.4.0).** Seed-VC now runs under `torch.inference_mode()` with fp16 autocast on cards with
+compute capability 7.0+ (Turing, Ampere, Ada, Blackwell; older cards use fp32). The BigVGAN vocoder also runs in fp16
+and switches back to fp32 for good if it ever returns non-finite audio. The model loads once and runs a short warm-up
+conversion. The voice reference is cached per voice. Without a pitch shift, your 16 kHz audio goes straight to
+Whisper, with no 16 → 22.05 → 16 kHz round trip. The Live tab shows how long each stage took
+(reference / features / diffusion / vocoder), and so does `data/engines/seed-vc-worker.log`. It warns when the GPU has
+under 600 MB of memory free: Windows then moves graphics memory into system RAM, which is very slow. Close games or
+other GPU apps if you see that warning.
+**Voice reference** in the Live tab: *Full 15 s* (default, best likeness), *Medium 10 s* or *Short 6 s*. The reference
+is most of what the model processes, so a shorter one converts a lot faster (about 2x for 15 s → 8 s on the CPU test),
+with slightly less likeness.
+**Settings → Device**: *Auto (best)* (default, the NVIDIA card with the most memory), any CUDA card (name, VRAM,
+compute capability) or *CPU*. The choice is saved in `data/voice-settings.json`, passed to the engine and the training
+job through `CUDA_VISIBLE_DEVICES`, and the engine restarts when it changes. If detection fails, the app falls back to
+Auto or CPU and says so. **GPU tier** (from VRAM): *≤6 GB* Fast + Medium reference, train batch 1 × 4;
+*8 GB* Balanced + Medium reference, batch 1 × 2 (for example an RTX 2070 Super); *12 GB+* Best + Full reference,
+batch 2 × 1. *Apply* sets the Live presets; the tier can be overridden. Training uses fp16 with a GradScaler, and bf16
+only on Ampere or newer.
+
+**Train this voice (1.4.0, Seed-VC, NVIDIA GPU).** The **🎓 Train this voice** button on a voice card fine-tunes
+Seed-VC on that character's audio, so it sounds more like them than zero-shot does. Training uses:
+* the voice's `ref.wav`,
+* plus any extra clean clips you add in the dialog (up to 10 min, uploaded as audio or video),
+* cut into 3-10 s utterances at pauses. Clipped, noisy, music-backed or silent pieces are dropped.
+
+The dialog shows how much usable audio there is: 1-10 min is accepted, and under 1 min trains but with a warning.
+*Quick* (300 steps), *Standard* (600, default) or *Thorough* (1000).
+* **Job**: it runs in the background in the Seed-VC environment, with a progress bar, step, ETA, loss, batch and
+  precision. It uses fp16 with a GradScaler and gradient accumulation. When it runs out of GPU memory, it retries with
+  half the batch.
+* **During training**: the Seed-VC engine is unloaded and Live / test clips use FreeVC, because an 8 GB card cannot
+  hold both.
+* **Cancel and resume**: *Cancel* stops cleanly. A checkpoint is written every 100 steps, so after a cancel, crash or
+  app restart the job shows as *interrupted* and **Resume** continues from the last checkpoint. *Discard* deletes that
+  progress.
+* **Result**: the trained model goes to `data/models/finetuned/<voice>/` (about 410 MB). Live and test clips use it
+  automatically, and the voice card shows a **🎓 Trained** chip. **Use trained voice** switches back to the base
+  model, and *Delete trained model* removes it.
+* **Fallback**: if a trained model is missing or does not load, the base model is used and the app says so.
+* **First training**: downloads about 234 MB of extra pinned, sha256-checked files from Hugging Face (the OpenVoice
+  tone-colour converter and the Seed-VC speaker bank that upstream `train.py` uses).
+* **Disk and data**: the resume checkpoint (about 1.2 GB) and the cut dataset are deleted once training finishes.
+  Training data lives in `data/training/<voice>/`. Deleting a voice also deletes its training data and trained model.
+
+**Export voice for Chatterbox (1.4.0).** **⬇ Export** on a voice card writes `PhantomVoices-<Voice>-<date>.zip` to your
+Downloads folder or a folder you choose, then offers *Download* and *Show in folder*. The zip contains:
+* `ref.wav`: the cleanest 10-20 s of the prepared reference, mono, 24 kHz, 16-bit, peak -1 dBFS, no clipping.
+* `reference_prepared.wav`: the full prepared reference.
+* `README.md`: how to use it with
+  [Chatterbox](https://github.com/resemble-ai/chatterbox), with `ChatterboxTTS.generate(text, audio_prompt_path="ref.wav")`
+  and voice conversion with `ChatterboxVC.generate(audio=..., target_voice_path="ref.wav")`, plus tips:
+  * use 10 s or more;
+  * `exaggeration` / `cfg_weight` default 0.5;
+  * for dramatic speech, try exaggeration 0.7 with cfg_weight 0.3.
+* `voice.json`: name, source and quality notes.
+* Optionally, with *Include trained Seed-VC model* (off by default), `seedvc/`: the fine-tuned checkpoint and its
+  config. It works **only in Seed-VC**, not in Chatterbox.
+
+**Fixed (1.4.0):** game audio with a noise gate (digital silence between words, as in many game voice files) is no
+longer reported as "Stitched". A file counts as gated when most of its pauses longer than 0.3 s contain digital
+silence. Those gaps are then treated as pauses inside one take.
+
 **Headphones warning:** if the monitor plays through speakers your mic picks it up and you get a loud feedback squeal.
 Wear headphones, or switch the monitor off.
 
@@ -240,6 +302,9 @@ seedvc_engine.py Seed-VC: GPU check, one-time installer, warm worker client, eng
 seedvc_worker.py Seed-VC inference process (runs in data/engines/seed-vc-venv)   requirements-seedvc.txt  its pins
 refprep.py       reference preparation + quality report (best single take 15-25 s or stitched; loudness) for both engines
 pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
+voice_trainer.py Train this voice: dataset prep, background job (state, resume, cancel), trained-model selection
+seedvc_train.py  Seed-VC fine-tune process (runs in data/engines/seed-vc-venv; fp16 + GradScaler, checkpoints)
+exporter.py      Export voice for Chatterbox (zip: ref.wav, README, voice.json, optional Seed-VC model)
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
 discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
 launcher.py      native desktop window (WebView2 / pywebview) + server; used by run.bat and the Windows exe
@@ -249,7 +314,7 @@ static/          single-page UI (HTML/CSS/JS, no CDN, works offline) + AudioWork
 run.sh run.bat   one-command launchers      requirements.txt
 updater.py release.py version.txt update_config.json manifest.json
 app.spec installer.iss build.bat windows/    Windows packaging kit
-data/            created at runtime: voices/, outputs/, tmp/, engines/ (Seed-VC) (not in the zip).
+data/            created at runtime: voices/, outputs/, tmp/, engines/ (Seed-VC), training/, models/finetuned/, exports/ (not in the zip).
                  On the Windows exe, user data stays in %APPDATA%\VoiceCloneStudio
 ```
 

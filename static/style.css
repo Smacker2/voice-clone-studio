@@ -190,3 +190,16 @@ details.setup{margin-top:4px}details.setup summary{cursor:pointer;font-weight:60
 .qchip.poor{color:var(--err);border-color:var(--err)}
 .qwarn{margin:4px 0 0;padding-left:18px;color:var(--warn);font-size:12.5px}
 .qguide{margin:4px 0 0;color:var(--mut);font-size:12.5px}
+
+/* 1.4.0: train this voice, device / GPU preset */
+.train-dlg{max-width:560px;width:92vw}
+.tr-data ul,.tr-model ul{margin:6px 0;padding-left:18px;font-size:13px}
+.tr-data li button{margin-left:8px}
+.tr-model{margin-top:10px}
+.qchip.trained{color:#cfc8ff;border-color:var(--acc)}
+.qchip.training{color:var(--warn);border-color:var(--warn)}
+.device-box{margin:8px 0;padding:8px 0;border-top:1px solid var(--line)}
+.device-box select,#liveRefSel,#trPreset{background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+.ex-folder{width:100%;box-sizing:border-box;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin-bottom:10px}
+.ex-opt{display:block;font-size:13.5px;margin:4px 0}
+#exportDlg{max-width:520px;width:92vw}

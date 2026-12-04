@@ -56,12 +56,13 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def fetch_models(cache_dir: str, progress=None) -> dict:
+def fetch_models(cache_dir: str, progress=None, files: list | None = None) -> dict:
     """Download (or reuse) every pinned file; verify sha256 where we know it. Returns {key: local_path}."""
     from huggingface_hub import hf_hub_download
     out = {}
-    total = len(pins.HF_FILES)
-    for i, f in enumerate(pins.HF_FILES):
+    files = pins.HF_FILES if files is None else files
+    total = len(files)
+    for i, f in enumerate(files):
         if progress:
             progress(i, total, f)
         path = hf_hub_download(repo_id=f["repo"], filename=f["file"], revision=f["revision"], cache_dir=cache_dir)
@@ -124,7 +125,23 @@ class SeedVC:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
         self.fp16 = bool(fp16) and self.device.type == "cuda"
+        self.cap = None
+        if self.device.type == "cuda":
+            try:
+                self.cap = torch.cuda.get_device_capability(self.device)
+            except Exception:  # noqa: BLE001
+                self.cap = None
+            # Pascal and older (compute < 7.0) have no fp16 tensor cores; fp16 there is slower than fp32
+            if self.cap is not None and self.cap[0] < 7:
+                self.fp16 = False
+            torch.backends.cuda.matmul.allow_tf32 = True   # Ampere+ only; no effect on Turing
+            torch.backends.cudnn.allow_tf32 = True
+        self.voc_half = self.fp16          # vocoder in fp16 too; falls back to fp32 if it ever gives non-finite audio
+        self.timing_sync = self.device.type == "cuda"
         files = fetch_models(cache_dir)
+        self.base_ckpt = files["dit"]
+        self.ckpt_key = None               # None = base model loaded; else (path, size, mtime) of a fine-tuned one
+        self.ckpt_error = None
 
         import yaml
         _install_dac_shim()
@@ -182,6 +199,94 @@ class SeedVC:
         self._mel = mel_spectrogram
         self._ref_cache: dict = {}
 
+    # ---------------------------------------------------------------- fine-tuned checkpoints (1.4.0)
+    def _load_weights(self, path: str, trusted_base: bool) -> None:
+        torch = self.torch
+        if trusted_base:  # pinned, checksum-verified checkpoint that predates weights_only
+            state = torch.load(path, map_location="cpu", weights_only=False)
+        else:             # our own fine-tuned files hold plain tensors only: never unpickle code from them
+            state = torch.load(path, map_location="cpu", weights_only=True)
+        params = state["net"]
+        loaded = 0
+        for key in self.model:
+            if key not in params:
+                continue
+            cur = self.model[key].state_dict()
+            sd = {k[7:] if k.startswith("module.") else k: v for k, v in params[key].items()}
+            sd = {k: v for k, v in sd.items() if k in cur and v.shape == cur[k].shape}
+            self.model[key].load_state_dict(sd, strict=False)
+            loaded += len(sd)
+        if not loaded:
+            raise RuntimeError("the checkpoint has no matching weights")
+        for key in self.model:
+            self.model[key].eval()
+
+    def use_checkpoint(self, path: str | None) -> str | None:
+        """Switch the DiT weights to a fine-tuned checkpoint (or back to the base model when path is falsy).
+        Cached: switching only happens when the voice's model changes. On failure the base model is restored
+        and the error is returned (conversion goes on with the base model)."""
+        key = None
+        err = None
+        if path:
+            try:
+                st = os.stat(path)
+                key = (os.path.abspath(path), st.st_size, int(st.st_mtime))
+            except OSError:
+                err = "the trained model file is missing"
+        if key == self.ckpt_key:
+            return err
+        t0 = time.time()
+        try:
+            if key is None:
+                self._load_weights(self.base_ckpt, trusted_base=True)
+            else:
+                self._load_weights(path, trusted_base=False)
+        except Exception as e:  # noqa: BLE001
+            log(traceback.format_exc())
+            err = f"{type(e).__name__}: {e}"
+            key = None
+            self._load_weights(self.base_ckpt, trusted_base=True)
+        self.ckpt_key = key
+        self._ref_cache.clear()  # the prompt depends on the length-regulator weights
+        log(f"weights: {'base' if key is None else key[0]} in {time.time() - t0:.1f} s" + (f" (error: {err})" if err else ""))
+        return err
+
+    def _sync(self):
+        if self.timing_sync:
+            self.torch.cuda.synchronize(self.device)
+
+    def vocode(self, mel):
+        torch = self.torch
+        if self.voc_half:
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                w = self.vocoder(mel.float())
+            w = w.float()
+            if bool(torch.isfinite(w).all()):
+                return w
+            log("vocoder: fp16 output was not finite; using fp32 from now on")
+            self.voc_half = False
+        return self.vocoder(mel.float()).float()
+
+    def warmup(self) -> float:
+        """One tiny conversion right after loading so the first real phrase does not pay for CUDA kernel setup."""
+        import numpy as np
+        import soundfile as sf
+        import tempfile
+        t0 = time.time()
+        d = tempfile.mkdtemp(prefix="pv-warm-")
+        try:
+            t = np.arange(int(self.sr * 2.0)) / self.sr
+            y = (0.2 * np.sin(2 * np.pi * 140 * t) * (0.5 + 0.5 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
+            a, b, o = os.path.join(d, "a.wav"), os.path.join(d, "b.wav"), os.path.join(d, "o.wav")
+            sf.write(a, y[: self.sr], self.sr)
+            sf.write(b, y, self.sr)
+            self.convert(a, b, o, diffusion_steps=2, max_ref_s=2.0)
+        finally:
+            self._ref_cache.clear()
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+        return round(time.time() - t0, 2)
+
     # ---------------------------------------------------------------- helpers
     def to_mel(self, x):
         return self._mel(x, **self.mel_args)
@@ -218,6 +323,21 @@ class SeedVC:
         import librosa
         y, _ = librosa.load(path, sr=sr, mono=True)
         return y
+
+    def load_source(self, path: str):
+        """Source phrase -> (audio at the model rate on the device, 16 kHz audio on the device or None).
+
+        Live phrases arrive at 16 kHz: they are resampled once on the device for the mel, and the original
+        16 kHz audio feeds Whisper directly (before 1.4.0 it went 16 -> 22.05 -> 16 kHz on the CPU)."""
+        import soundfile as sf
+        import torchaudio
+        torch = self.torch
+        y, sr = sf.read(path, dtype="float32", always_2d=True)
+        x = torch.from_numpy(y.mean(axis=1).copy()).unsqueeze(0).to(self.device)
+        if sr == self.sr:
+            return x, None
+        x16 = x if sr == 16000 else None
+        return torchaudio.functional.resample(x, sr, self.sr), x16
 
     def reference(self, target: str, max_ref_s: float):
         """Prompt condition, mel and speaker style for a reference clip; cached per file version."""
@@ -268,24 +388,36 @@ class SeedVC:
 
     def convert(self, source: str, target: str, out: str, diffusion_steps: int = 25, cfg_rate: float = 0.7,
                 length_adjust: float = 1.0, max_ref_s: float = 25.0, semitones: float = 0.0,
-                shift_method: str = "resample") -> dict:
+                shift_method: str = "resample", checkpoint: str | None = None) -> dict:
         import numpy as np
         import soundfile as sf
         import torchaudio
         torch = self.torch
         t0 = time.time()
-        with torch.no_grad():
+        tm = {"weights": 0.0, "reference": 0.0, "features": 0.0, "diffusion": 0.0, "vocoder": 0.0}
+        ck_err = self.use_checkpoint(checkpoint) if checkpoint is not None or self.ckpt_key is not None else None
+        tm["weights"] = time.time() - t0
+        with torch.inference_mode():
+            t1 = time.time()
             prompt, mel2, style2 = self.reference(target, max_ref_s)
-            src = self.load_wav(source, self.sr)
-            src_t = torch.tensor(src).unsqueeze(0).float().to(self.device)
+            self._sync()
+            tm["reference"] = time.time() - t1   # ~0 when cached (same voice and file as the last phrase)
+            t1 = time.time()
+            src_t, src16 = self.load_source(source)
             semitones = max(-12.0, min(12.0, float(semitones or 0.0)))
-            src_t, len_factor = self.shift_source(src_t, semitones, shift_method)
+            src_t2, len_factor = self.shift_source(src_t, semitones, shift_method)
+            if src_t2 is not src_t:
+                src16 = None  # shifted audio: Whisper must hear the shifted version
+            src_t = src_t2
             length_adjust = length_adjust * len_factor
-            src16 = torchaudio.functional.resample(src_t, self.sr, 16000)
+            if src16 is None:
+                src16 = torchaudio.functional.resample(src_t, self.sr, 16000)
             s_alt = self.semantic_long(src16)
             mel = self.to_mel(src_t.float())
             tlen = torch.LongTensor([int(mel.size(2) * length_adjust)]).to(self.device)
             cond, *_ = self.model.length_regulator(s_alt, ylens=tlen, n_quantizers=3, f0=None)
+            self._sync()
+            tm["features"] = time.time() - t1
 
             max_ctx = self.sr // self.hop * 30
             max_src = max(64, max_ctx - mel2.size(2))
@@ -296,13 +428,18 @@ class SeedVC:
                 piece = cond[:, done:done + max_src]
                 last = done + max_src >= cond.size(1)
                 cat = torch.cat([prompt, piece], dim=1)
+                t1 = time.time()
                 with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.fp16):
                     vc = self.model.cfm.inference(cat, torch.LongTensor([cat.size(1)]).to(self.device),
                                                   mel2, style2, None, int(diffusion_steps),
                                                   inference_cfg_rate=float(cfg_rate))
                     vc = vc[:, :, mel2.size(-1):]
-                wave = self.vocoder(vc.float()).squeeze()[None, :]
+                self._sync()
+                t2 = time.time()
+                tm["diffusion"] += t2 - t1
+                wave = self.vocode(vc).squeeze()[None, :]
                 w = wave[0].float().cpu().numpy()
+                tm["vocoder"] += time.time() - t2
                 if prev is None:
                     if last:
                         chunks.append(w)
@@ -320,13 +457,25 @@ class SeedVC:
                         break
                 prev = w[-overlap_wave:]
                 done += vc.size(2) - overlap_frames
-            y = np.concatenate(chunks).astype(np.float32) if chunks else np.zeros(0, np.float32)
+        y = np.concatenate(chunks).astype(np.float32) if chunks else np.zeros(0, np.float32)
         peak = float(np.max(np.abs(y))) if len(y) else 0.0
         if peak > 0.99:
             y = y * (0.99 / peak)
         sf.write(out, y, self.sr, subtype="PCM_16")
-        return {"sr": self.sr, "seconds": round(time.time() - t0, 3), "out": out, "samples": int(len(y)),
-                "semitones": round(semitones, 2)}
+        res = {"sr": self.sr, "seconds": round(time.time() - t0, 3), "out": out, "samples": int(len(y)),
+               "semitones": round(semitones, 2), "timings": {k: round(v, 3) for k, v in tm.items()},
+               "trained": self.ckpt_key is not None, "fp16": self.fp16, "vocoder_fp16": self.voc_half}
+        if ck_err:
+            res["checkpoint_error"] = ck_err
+        if self.device.type == "cuda":
+            try:  # a nearly full card makes Windows spill GPU memory into system RAM, which is many times slower
+                free, total = torch.cuda.mem_get_info(self.device)
+                res["vram_free_mb"] = int(free / 2**20)
+                res["vram_total_mb"] = int(total / 2**20)
+                res["vram_worker_mb"] = int(torch.cuda.memory_reserved(self.device) / 2**20)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
 
 
 def main(argv=None) -> int:
@@ -336,6 +485,7 @@ def main(argv=None) -> int:
     p.add_argument("--hf-cache", required=True, help="Hugging Face cache folder for the checkpoints")
     p.add_argument("--device", default="auto")
     p.add_argument("--no-fp16", action="store_true")
+    p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--download-only", action="store_true")
     args = p.parse_args(argv)
 
@@ -366,7 +516,16 @@ def main(argv=None) -> int:
         info = {"event": "ready", "device": str(eng.device), "fp16": eng.fp16, "load_s": round(time.time() - t0, 1),
                 "torch": torch.__version__, "cuda": bool(torch.cuda.is_available())}
         if eng.device.type == "cuda":
-            info["gpu"] = torch.cuda.get_device_name(0)
+            info["gpu"] = torch.cuda.get_device_name(eng.device)
+            info["compute_cap"] = list(eng.cap) if eng.cap else None
+            info["vram_mb"] = int(torch.cuda.get_device_properties(eng.device).total_memory / 2**20)
+            if not args.no_warmup:
+                try:
+                    info["warmup_s"] = eng.warmup()
+                    info["vram_used_mb"] = int(torch.cuda.max_memory_allocated(eng.device) / 2**20)
+                except Exception as e:  # noqa: BLE001  (warm-up is only an optimisation)
+                    log("warm-up failed: " + traceback.format_exc())
+                    info["warmup_error"] = f"{type(e).__name__}: {e}"
         emit(info)
     except Exception as e:  # noqa: BLE001
         log(traceback.format_exc())
@@ -399,7 +558,8 @@ def main(argv=None) -> int:
                               length_adjust=float(req.get("length_adjust", 1.0)),
                               max_ref_s=float(req.get("max_ref_s", 25)),
                               semitones=float(req.get("semitones", 0.0)),
-                              shift_method=str(req.get("shift_method", "resample")))
+                              shift_method=str(req.get("shift_method", "resample")),
+                              checkpoint=req.get("checkpoint") or None)
             emit({"id": rid, "ok": True, **res})
         except Exception as e:  # noqa: BLE001
             log(traceback.format_exc())

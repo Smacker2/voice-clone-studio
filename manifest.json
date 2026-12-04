@@ -1,10 +1,10 @@
 {
-  "version": "1.3.0",
-  "notes": "Pitch matching (Auto/Manual/Off, Seed-VC), live quality presets Fast/Balanced/Best with latency readout and slow-conversion suggestion, and better reference preparation: prefers one clean 15-25 s take, with a quality indicator and tips on every voice card. References are re-prepared automatically.",
+  "version": "1.4.0",
+  "notes": "Train this voice: fine-tune Seed-VC on a character's audio (background job with progress, cancel/resume, fp16). Faster Seed-VC (fp16 vocoder, warm-up, fewer resamples, per-stage timings, reference length option). Settings device picker and GPU-tier presets. Export voice for Chatterbox (zip with a clean 24 kHz ref.wav). Fixed the false Stitched warning on noise-gated game audio.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "b51c4e9203cf4e29545a892eb7b21e6c5b05a61cd2eb1ab7311eae99c92e06d5"
+      "sha256": "2bd6b3e98103d2c2382ba02403659896199242a1214e5f89a0e9d85905146f54"
     },
     {
       "path": "app.spec",
@@ -39,8 +39,12 @@
       "sha256": "feec011513f6c16b6858461eeb3039ff77cdaf42c5b9a56db89ba82eb4545b2a"
     },
     {
+      "path": "exporter.py",
+      "sha256": "e499e804e0345b1161f13c9af4e537b36f12a99e0974b8c2b458f6b649671831"
+    },
+    {
       "path": "installer.iss",
-      "sha256": "838a06c954022f1f0a21efb877bb72308f1027e2987e1300c5bf2eb2bdc8bbc7"
+      "sha256": "95d0ece03a2c20712fd403f89ad2e8850fddb6631672a3d7398ea2fe2d9aacd9"
     },
     {
       "path": "launch-hidden.vbs",
@@ -56,7 +60,7 @@
     },
     {
       "path": "refprep.py",
-      "sha256": "34e1cd7a0e899930e653fb5e5f26f001d491fcf3ee8a748e756a301029a01bbe"
+      "sha256": "651f2ebf66aa5fcc73cd3639d08b1d3a6fdc8cc0b1475580cf4ab4f67658ba82"
     },
     {
       "path": "release.py",
@@ -80,19 +84,23 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "3bc2c0322e3e6e599c8eae988a83b5bba02240a2b87d87ea3e835176e655f238"
+      "sha256": "9c720359e2328fe6a01a2b93667b7f583d61ebb1fc5b9805aa8e94f7b95e31bf"
+    },
+    {
+      "path": "seedvc_train.py",
+      "sha256": "3e6193fb3ebebfc8500fdbaa45b578012c3fc078178565b176d52f76c454e341"
     },
     {
       "path": "seedvc_worker.py",
-      "sha256": "77dcff926e0693738f30c49430f2affab8f6e7d57b10d56170a20ba82495c688"
+      "sha256": "f02fbd152b7ba4f47846e86f0f16392f68c96810614aacad9c1e2e3cff69d9c2"
     },
     {
       "path": "server.py",
-      "sha256": "c9a822708abad67f295e160840e2021a3c8a181b3613b507bead0558695a282a"
+      "sha256": "5cdb2b37ae90641f9d1a9fe9e60bfdf42b563cb3647cd05a8087995ec7a05352"
     },
     {
       "path": "static/app.js",
-      "sha256": "6ae70cda122226770d63f419c71805bdb3be341bbff377b2cc68286a30f70085"
+      "sha256": "7a0f309208760e30f3eb93909188496cf1def9f6636353fcc2f6a749be74f150"
     },
     {
       "path": "static/favicon.ico",
@@ -108,11 +116,11 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "dd9af819ed95c8c804fc4f9bc92d52ac06241158caa67504aeab8b1dabce63e4"
+      "sha256": "77d8947993769470f0fa829020aee388e5e4bbcd185d6b02b193f0c1436aadeb"
     },
     {
       "path": "static/style.css",
-      "sha256": "80707dcaeb8c0ac492f11cc6fd10774c18b0d2597d7613806897dfe3407341a3"
+      "sha256": "581fabc29ea74fa0d8654c518a74342a435eecb29717815bc5b0d979039c879f"
     },
     {
       "path": "static/worklet.js",
@@ -124,7 +132,11 @@
     },
     {
       "path": "version.txt",
-      "sha256": "64d23f858ef51b0f996e4966d4e27c0371b437e2d2787890b1f7ad22d4ec5663"
+      "sha256": "78b591400c56b7b67b8cb3b2b8a8e65e9093897f02ce0878e6b5405c68620fa7"
+    },
+    {
+      "path": "voice_trainer.py",
+      "sha256": "8042a669a78380b5018bcc9ed44194b63bac5a06450cf15483bbbd42cfcc5961"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

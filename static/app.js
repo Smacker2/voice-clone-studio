@@ -304,10 +304,28 @@
         previewAudio.play().catch(reset);
       });
       if (!(sample && sample.id === v.id)) mk("Use this voice", async () => { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); });
+      mk("🎓 Train this voice", () => openTrain(v));
+      mk("⬇ Export", () => openExport(v));
       mk("✎ Rename", () => startRename(v, nameRow, nm));
       mk("🗑 Delete", () => confirmDelete(v), "danger");
       card.onclick = async () => { if (!(sample && sample.id === v.id)) { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); } };
       card.append(nameRow, meta);
+      const tst = v.training || {};
+      if (v.trained || ["preparing", "starting", "running"].includes(tst.status)) {
+        const trow = document.createElement("div"); trow.className = "vmeta";
+        if (v.trained) {
+          const c = document.createElement("span"); c.className = "qchip trained";
+          c.textContent = v.trained.use && v.trained.compatible ? "🎓 Trained" : "🎓 Trained (using base model)";
+          c.title = "Fine-tuned for " + v.trained.steps + " steps on " + (v.trained.seconds || 0).toFixed(0) + " s of clean speech. Open Train this voice to switch or delete it.";
+          trow.appendChild(c);
+        }
+        if (["preparing", "starting", "running"].includes(tst.status)) {
+          const c = document.createElement("span"); c.className = "qchip training";
+          c.textContent = "Training " + (tst.total ? Math.floor(100 * (tst.step || 0) / tst.total) : 0) + "%";
+          trow.appendChild(c);
+        }
+        card.appendChild(trow);
+      }
       const q = v.ref_quality;
       if (q) {
         const row = document.createElement("div"); row.className = "vmeta";
@@ -723,7 +741,8 @@
       $("testSaveBtn").href = j.url + "?download=1"; $("testSaveBtn").hidden = false;
       $("testResultMeta").textContent = "“" + j.voice_name + "” · " + j.duration.toFixed(1) + " s, converted in " + j.seconds_taken + " s" + (j.engine_label ? " with " + j.engine_label : "")
         + (j.steps ? " · " + j.steps + " steps" : "")
-        + (j.pitch && j.pitch.applied ? " · pitch " + fmtSt(j.pitch.shift) : "");
+        + (j.pitch && j.pitch.applied ? " · pitch " + fmtSt(j.pitch.shift) : "")
+        + (j.trained ? " · trained model" : "");
       if (j.notice) engineNotice(j.notice);
       refreshEngine();
       $("testResult").hidden = false;
@@ -764,6 +783,7 @@
     $("pitchManualRow").hidden = vset.pitch_mode !== "manual";
     $("pitchSlider").value = vset.pitch_manual; $("pitchSliderVal").textContent = fmtSt(vset.pitch_manual);
     $("testQuality").value = vset.test_quality;
+    if (vset.live_ref) $("liveRefSel").value = vset.live_ref;
   }
   async function saveSettings(patch) {
     Object.assign(vset, patch); paintSettings();
@@ -776,12 +796,24 @@
   let sliderT = null;
   $("pitchSlider").oninput = () => { const v = parseFloat($("pitchSlider").value); $("pitchSliderVal").textContent = fmtSt(v); clearTimeout(sliderT); sliderT = setTimeout(() => saveSettings({ pitch_manual: v }), 250); };
   $("testQuality").onchange = () => saveSettings({ test_quality: $("testQuality").value });
+  $("liveRefSel").onchange = () => saveSettings({ live_ref: $("liveRefSel").value });
   function showLatency(m) {
     if (!m.phrase_s || m.convert_s == null) return;
     const r = m.convert_s / Math.max(0.3, m.phrase_s);
     const keeps = r <= 1.0;
     $("latReadout").textContent = "Converted " + m.phrase_s.toFixed(1) + " s of speech in " + m.convert_s.toFixed(1) + " s (" + r.toFixed(1) + "x) · " + (keeps ? "keeping up" : "falling behind")
-      + (m.steps ? " · " + m.steps + " steps" : "");
+      + (m.steps ? " · " + m.steps + " steps" : "") + (m.trained ? " · trained model" : "");
+    const t = m.timings;
+    if (t) {
+      const f = (x) => (x || 0).toFixed(2) + " s";
+      const other = Math.max(0, m.convert_s - (t.weights || 0) - (t.reference || 0) - (t.features || 0) - (t.diffusion || 0) - (t.vocoder || 0));
+      $("latStages").textContent = "Where the time went: features " + f(t.features) + " · diffusion " + f(t.diffusion) + " · vocoder " + f(t.vocoder)
+        + ((t.reference || 0) > 0.01 ? " · voice reference " + f(t.reference) : "") + ((t.weights || 0) > 0.01 ? " · loading model " + f(t.weights) : "")
+        + " · other " + f(other);
+    } else $("latStages").textContent = "";
+    const low = m.vram_free_mb != null && m.vram_free_mb < 600;
+    $("vramNote").hidden = !low;
+    if (low) $("vramNote").textContent = "Your graphics card is almost out of memory (" + m.vram_free_mb + " MB free of " + m.vram_total_mb + " MB). Windows then moves GPU memory into normal RAM, which makes conversion many times slower. Close games or other apps that use the GPU, or pick a smaller GPU preset.";
   }
   function showSuggest(m) { suggestQ = m.quality; $("suggestText").textContent = m.message; $("suggestYes").textContent = "Switch to " + m.label; $("suggestNote").hidden = false; }
   $("suggestYes").onclick = () => { if (suggestQ) saveSettings({ live_quality: suggestQ }); $("suggestNote").hidden = true; };
@@ -973,6 +1005,173 @@
   };
   refreshUpdate();
   setInterval(refreshUpdate, 4000);
+
+  // ------------------------------------------------------------ 1.4.0: processing device + GPU preset
+  async function loadDevices() {
+    try {
+      const d = await api("/api/devices");
+      const sel = $("deviceSel"); sel.innerHTML = "";
+      d.devices.forEach(x => { const o = document.createElement("option"); o.value = x.id; o.textContent = x.label; sel.appendChild(o); });
+      sel.value = d.selected;
+      const p = d.pick || {};
+      $("deviceNote").textContent = (p.note ? p.note + " " : "") + (d.detect_error && !(d.devices.length > 2) ? "GPU detection: " + d.detect_error : "")
+        + (p.device === "cuda" && p.name ? "Using " + p.name + "." : p.device === "cpu" ? "Using the CPU (very slow)." : "");
+      const ts = $("tierSel"); ts.innerHTML = "";
+      const auto = document.createElement("option"); auto.value = "auto"; auto.textContent = "Auto (" + d.tiers[d.tier.auto].label + ")"; ts.appendChild(auto);
+      Object.entries(d.tiers).forEach(([k, t]) => { const o = document.createElement("option"); o.value = k; o.textContent = t.label; ts.appendChild(o); });
+      ts.value = d.tier.override ? d.tier.key : "auto";
+      const t = d.tier;
+      $("tierNote").textContent = t.note + " Recommended live: " + (vset.labels ? vset.labels[t.live_quality] : t.live_quality) + ", reference " + t.live_ref
+        + ". Precision: " + t.precision + " (training " + t.train_precision + ")" + (t.train_batch ? ", training batch " + t.train_batch + " x " + t.train_accum : "") + ".";
+    } catch (e) { $("deviceNote").textContent = "Could not read the devices: " + e.message; }
+  }
+  $("deviceSel").onchange = async () => { await saveSettings({ device: $("deviceSel").value }); loadDevices(); refreshEngine(); };
+  $("tierSel").onchange = async () => { await saveSettings({ tier: $("tierSel").value }); loadDevices(); };
+  $("tierApply").onclick = async () => {
+    try { vset = await api("/api/devices/apply-tier", { method: "POST" }); paintSettings(); } catch (e) { liveErr(e.message); }
+  };
+  loadDevices();
+
+  // ------------------------------------------------------------ 1.4.0: Train this voice
+  let trVoice = null, trTimer = 0, trSummary = null;
+  const fmtDur = (s) => s >= 60 ? Math.floor(s / 60) + " min " + String(Math.round(s % 60)).padStart(2, "0") + " s" : Math.round(s) + " s";
+  function openTrain(v) {
+    trVoice = v; $("trName").textContent = v.name; $("trError").hidden = true; $("trClipMsg").dataset.err = "";
+    $("trainDlg").showModal(); refreshTrain();
+  }
+  $("trClose").onclick = () => { $("trainDlg").close(); };
+  $("trainDlg").addEventListener("close", () => { clearTimeout(trTimer); trVoice = null; refreshCatalog(); });
+  async function trApi(path, opts) { return api("/api/voices/" + trVoice.id + path, opts); }
+  async function refreshTrain() {
+    clearTimeout(trTimer);
+    if (!trVoice) return;
+    let j;
+    try { j = await trApi("/training"); } catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; return; }
+    trSummary = j; renderTrain(j);
+    if (["preparing", "starting", "running"].includes(j.status) || j.active) trTimer = setTimeout(refreshTrain, 2000);
+  }
+  function renderTrain(j) {
+    const av = j.availability || {};
+    $("trUnavailable").hidden = !!av.ok; $("trUnavailable").textContent = av.reason || "";
+    const ps = $("trPreset");
+    if (!ps.options.length) Object.entries(j.preset_labels).forEach(([k, l]) => { const o = document.createElement("option"); o.value = k; o.textContent = l; ps.appendChild(o); });
+    ps.value = j.preset || j.default_preset;
+    // data summary
+    const box = $("trData"); box.innerHTML = "";
+    const head = document.createElement("div"); head.className = "small";
+    const clipS = (j.clips || []).reduce((a, c) => a + c.seconds, 0);
+    head.textContent = "Training audio: this voice's sample (" + (trVoice.duration || 0).toFixed(0) + " s)" + (j.clips.length ? " + " + j.clips.length + " extra clip(s) (" + fmtDur(clipS) + ")" : "") + ".";
+    box.appendChild(head);
+    const total = (trVoice.duration || 0) + clipS;
+    if (total < j.warn_total_s) {
+      const w = document.createElement("div"); w.className = "note warn";
+      w.textContent = "That's under 1 minute of audio. Training still works, but 1-10 minutes of clean speech of this character gives a much closer match. Add more clips if you have them.";
+      box.appendChild(w);
+    }
+    if (j.clips.length) {
+      const ul = document.createElement("ul");
+      j.clips.forEach(c => {
+        const li = document.createElement("li"); li.textContent = c.name + " · " + fmtDur(c.seconds);
+        const b = document.createElement("button"); b.className = "btn small ghost"; b.textContent = "Remove"; b.type = "button";
+        b.disabled = j.active;
+        b.onclick = async () => { try { renderTrain(await trApi("/training/clips/" + c.id, { method: "DELETE" })); } catch (e) { $("trClipMsg").textContent = e.message; } };
+        li.appendChild(b); ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+    if (j.dataset) {
+      const d = document.createElement("div"); d.className = "muted small";
+      d.textContent = "Last prepared: " + j.dataset.utterances + " clean pieces, " + fmtDur(j.dataset.seconds) + " of speech." + (j.dataset.warnings || []).map(w => " " + w.text).join("");
+      box.appendChild(d);
+    }
+    // progress
+    const runningish = ["preparing", "starting", "running"].includes(j.status);
+    $("trProgressBox").hidden = !(runningish || ["cancelled", "interrupted", "error", "done"].includes(j.status));
+    const pct = j.total ? Math.min(100, 100 * (j.step || 0) / j.total) : 0;
+    $("trBar").style.width = (j.status === "done" ? 100 : pct) + "%";
+    let st = j.message || "";
+    if (j.status === "running") st = "Step " + j.step + " of " + j.total + (j.eta_s != null ? " · about " + fmtDur(j.eta_s) + " left" : "") + (j.loss != null ? " · loss " + Number(j.loss).toFixed(3) : "")
+      + (j.batch_size ? " · batch " + j.batch_size + " x " + j.accum : "") + (j.precision ? " · " + j.precision : "") + (j.vram_peak_mb ? " · GPU memory " + (j.vram_peak_mb / 1024).toFixed(1) + " GB" : "")
+      + (j.message && j.message.startsWith("Stopping") ? " · " + j.message : "");
+    $("trStatus").textContent = st;
+    $("trError").hidden = j.status !== "error"; $("trError").textContent = j.status === "error" ? (j.message || j.error || "Training failed.") : "";
+    // buttons
+    const other = trSummary && trSummary.busy && trSummary.busy !== trVoice.id;
+    $("trStart").hidden = runningish;
+    $("trStart").disabled = !av.ok || other;
+    $("trStart").textContent = (j.resumable && ["cancelled", "interrupted", "error"].includes(j.status)) ? "Resume training" : (j.model ? "Train again" : "Start training");
+    $("trStart").title = other ? "Another voice is training right now." : "";
+    $("trCancel").hidden = !runningish;
+    $("trDiscard").hidden = runningish || !j.resumable;
+    $("trClipInput").disabled = runningish;
+    // trained model
+    const mbox = $("trModel"); mbox.innerHTML = "";
+    if (j.model) {
+      const m = j.model;
+      const row = document.createElement("div"); row.className = "vc-row";
+      const lab = document.createElement("label");
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!m.use; cb.disabled = !m.compatible;
+      cb.onchange = async () => { try { renderTrain(await trApi("/trained", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ use: cb.checked }) })); } catch (e) { $("trClipMsg").textContent = e.message; } };
+      lab.append(cb, document.createTextNode(" Use trained voice (off = base model)"));
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn small danger"; del.textContent = "Delete trained model";
+      del.onclick = async () => {
+        if (!confirm("Delete the trained model for " + trVoice.name + "? The voice itself stays and goes back to the base model.")) return;
+        try { renderTrain(await trApi("/trained", { method: "DELETE" })); } catch (e) { $("trClipMsg").textContent = e.message; }
+      };
+      row.append(lab, del); mbox.appendChild(row);
+      const info = document.createElement("p"); info.className = "muted small";
+      info.textContent = "Trained " + new Date(m.created * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + " · " + m.steps + " steps on " + fmtDur(m.seconds || 0) + " of speech · " + m.size_mb + " MB"
+        + (m.compatible ? "" : " · made for a different Seed-VC version, so the base model is used. Train again to update it.");
+      mbox.appendChild(info);
+    }
+  }
+  $("trStart").onclick = async () => {
+    $("trError").hidden = true;
+    const resume = $("trStart").textContent.startsWith("Resume");
+    try { renderTrain(await trApi("/training/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ preset: $("trPreset").value, resume }) })); refreshTrain(); }
+    catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; }
+  };
+  $("trCancel").onclick = async () => { try { renderTrain(await trApi("/training/cancel", { method: "POST" })); refreshTrain(); } catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; } };
+  $("trDiscard").onclick = async () => {
+    if (!confirm("Discard the saved training progress for " + trVoice.name + "?")) return;
+    try { renderTrain(await trApi("/training/discard", { method: "POST" })); } catch (e) { $("trError").textContent = e.message; $("trError").hidden = false; }
+  };
+  $("trClipInput").onchange = async () => {
+    const files = [...$("trClipInput").files]; $("trClipInput").value = "";
+    for (const f of files) {
+      $("trClipMsg").textContent = "Adding " + f.name + "…";
+      const fd = new FormData(); fd.append("file", f);
+      try { const j = await trApi("/training/clips", { method: "POST", body: fd }); renderTrain(j); $("trClipMsg").textContent = "Added " + f.name + "."; }
+      catch (e) { $("trClipMsg").textContent = f.name + ": " + e.message; }
+    }
+  };
+  // ------------------------------------------------------------ 1.4.0: Export voice
+  let exVoice = null, exFolderDefault = "";
+  async function openExport(v) {
+    exVoice = v; $("exName").textContent = v.name; $("exError").hidden = true; $("exResult").textContent = "";
+    $("exDownload").hidden = true; $("exReveal").hidden = true; $("exGo").disabled = false;
+    const t = v.trained;
+    $("exModel").checked = false; $("exModel").disabled = !t;
+    $("exModelNote").textContent = t ? "(about " + t.size_mb + " MB; works in Seed-VC only, not in Chatterbox)" : "(train this voice first)";
+    if (!exFolderDefault) { try { exFolderDefault = (await api("/api/export/folder")).folder; } catch (e) { exFolderDefault = ""; } }
+    if (!$("exFolder").value) $("exFolder").value = exFolderDefault;
+    $("exportDlg").showModal();
+  }
+  $("exClose").onclick = () => $("exportDlg").close();
+  $("exGo").onclick = async () => {
+    $("exError").hidden = true; $("exGo").disabled = true; $("exResult").textContent = "Exporting…";
+    try {
+      const j = await api("/api/voices/" + exVoice.id + "/export", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ include_model: $("exModel").checked, folder: $("exFolder").value }) });
+      $("exResult").textContent = "Saved " + j.name + " (" + (j.bytes / 1e6).toFixed(1) + " MB) to " + j.folder + ". Reference: " + j.ref.seconds.toFixed(1) + " s." + (j.ref.notes || []).map(n => " " + n).join("");
+      $("exDownload").href = j.url; $("exDownload").hidden = false; $("exReveal").hidden = false; $("exReveal").dataset.name = j.name;
+    } catch (e) { $("exResult").textContent = ""; $("exError").textContent = e.message; $("exError").hidden = false; }
+    $("exGo").disabled = false;
+  };
+  $("exReveal").onclick = async () => { try { await api("/api/exports/" + encodeURIComponent($("exReveal").dataset.name) + "/reveal", { method: "POST" }); } catch (e) { $("exError").textContent = e.message; $("exError").hidden = false; } };
+
+  // keep the cards' training chips fresh while a job runs
+  setInterval(() => { if (voices.some(v => v.training && ["preparing", "starting", "running"].includes(v.training.status))) refreshCatalog(); }, 5000);
 
   refreshCatalog();
 

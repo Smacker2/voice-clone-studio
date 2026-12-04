@@ -861,7 +861,7 @@ def test_refprep_v2():
     orig = ref.read_bytes()
     p = refprep.prepared_ref(ref)
     meta = json.loads((vd / "ref_prepared.json").read_text())
-    ok("refprep v2: cache records the algorithm version", meta["v"] == refprep.PREP_VERSION == 2 and meta["algo"] == 2, {k: meta.get(k) for k in ("v", "algo")})
+    ok("refprep v2: cache records the algorithm version", meta["v"] == refprep.PREP_VERSION >= 2 and meta["algo"] == refprep.PREP_VERSION, {k: meta.get(k) for k in ("v", "algo")})
     meta["v"] = 1
     meta.pop("f0_hz", None)
     (vd / "ref_prepared.json").write_text(json.dumps(meta))
@@ -869,13 +869,41 @@ def test_refprep_v2():
     time.sleep(0.02)
     refprep.prepared_ref(ref)
     meta2 = json.loads((vd / "ref_prepared.json").read_text())
-    ok("refprep v2: an older cached version is re-prepared", meta2["v"] == 2 and p.stat().st_mtime_ns != m_old)
+    ok("refprep v2: an older cached version is re-prepared", meta2["v"] == refprep.PREP_VERSION and p.stat().st_mtime_ns != m_old)
     ok("refprep v2: user's ref.wav is byte-identical", ref.read_bytes() == orig)
     q = refprep.quality_info(ref)
     ok("refprep v2: quality_info has what the voice card shows", q and q["mode"] == "single" and q["grade"] and "guidance" in q and isinstance(q["warnings"], list), q)
     f0 = refprep.reference_f0(ref)
     ok("refprep v2: reference F0 measured and cached", f0 and abs(f0 - 170) < 15, f0)
     ok("refprep v2: unreadable ref -> no quality info, no crash", refprep.quality_info(vd / "missing.wav") is None and refprep.reference_f0(vd / "missing.wav") is None)
+    # (j) 1.4.0: a noise-gated game voice file (one continuous take whose pauses between sentences drop to
+    # digital silence) is NOT "stitched". Pattern of best_single_take_JoshuaGraham.wav: 25.3 s, 7 digital-silence
+    # gaps of 0.17-1.05 s between sentences, no room noise anywhere else.
+    def gated_speech(sentences, gaps, f=120.0):
+        parts = [gap(0.32)]
+        for k, (sec, g) in enumerate(zip(sentences, gaps)):
+            # inside a sentence: short (0.2 s) quiet pauses that are not digitally silent (breaths / decay)
+            s_, tot = [], 0.0
+            while tot < sec:
+                d = min(1.4, sec - tot)
+                tt = np.arange(int(d * sr)) / sr
+                ph = 2 * np.pi * np.cumsum(f * (1 + 0.1 * np.sin(2 * np.pi * 0.8 * tt))) / sr
+                s_ += [(0.22 * np.sin(ph) + 0.08 * np.sin(2 * ph)) * (0.5 + 0.5 * np.abs(np.sin(2 * np.pi * 2.1 * tt))), sil(0.2, 0.0006)]
+                tot += d + 0.2
+            parts += [np.concatenate(s_)[: int(sec * sr)].astype(np.float32), gap(g)]
+        return np.concatenate(parts)
+    sent = [1.6, 3.4, 3.4, 3.6, 5.3, 3.9, 2.9, 1.0]
+    gaps = [0.58, 0.17, 0.78, 0.68, 1.05, 0.52, 0.30, 0.0]
+    game = gated_speech(sent, gaps)
+    out, info = refprep.prepare_array(game, sr)
+    ok("refprep 1.4: noise-gated game file (7 silent gaps) -> one single take, not stitched",
+       info["mode"] == "single" and info["takes"] == 1 and info.get("gated") is True, info)
+    ok("refprep 1.4: joined clips with room-noise pauses are still stitched", refprep.prepare_array(st, sr)[1]["mode"] == "stitched")
+    real = Path("/workspace/joshua-graham-clips/best_single_take_JoshuaGraham.wav")
+    if real.exists():
+        yj, srj = sf.read(str(real), dtype="float32")
+        _, ij = refprep.prepare_array(yj, srj)
+        ok("refprep 1.4: real Joshua Graham game clip -> clean single take", ij["mode"] == "single" and ij["takes"] == 1, ij)
     # (i) digital pause sorting pitfall: gaps never leak into the output as long silence
     out, info = refprep.prepare_array(st, sr)
     ok("refprep v2: stitched output has no long dead gaps", info["speech_s"] / info["prepared_s"] > 0.75, info)
