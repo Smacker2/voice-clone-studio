@@ -83,13 +83,41 @@ Pick the language, type up to 1000 characters, press *Generate*. Play it in the 
 
 ### 4. Live voice changer (near-live)
 Open the **Live voice changer** tab, press *Start live* and talk. It is **near-live, not instant**: audio is cut into
-phrases at short pauses, each phrase is converted to the active voice and played back, so expect ~2–4 s delay on a CPU
+phrases at short pauses, each phrase is converted to the active voice and played back, so expect ~2–4 s delay with FreeVC on a CPU (Seed-VC on a GPU: depends on the card)
 (mic level meter and a latency readout are shown). Mic access works on `http://127.0.0.1` / `localhost` or https only.
 
 **Try a test clip.** Before going live, use *Record test* under the Live tab (up to 30 seconds). Then press
-*Play back in selected voice* to hear that recording converted with the same FreeVC model as live mode. Change the
+*Play back in selected voice* to hear that recording converted with the same voice engine as live mode. Change the
 active voice and play again to compare, or *Play original* / *Save clip* the converted audio. The first conversion
-may download the ~0.9 GB model if you have not used live mode yet.
+may download the model if you have not used live mode yet.
+
+#### Voice engine: Seed-VC (NVIDIA GPU) or FreeVC
+The live changer and the test clip use one of two voice-conversion engines. The footer has a **Voice engine**
+selector: *Auto* (default), *Seed-VC (NVIDIA GPU)* or *FreeVC*. The Live tab shows which engine is active and why.
+
+* **Seed-VC** ([Plachtaa/seed-vc](https://github.com/Plachtaa/seed-vc), v1 speech model
+  `seed-uvit-whisper-small-wavenet`, zero-shot, pitch conditioning off) is a much stronger model and is used
+  automatically when an NVIDIA graphics card is found. It is installed **once, on first use** (or when you press
+  *Install Seed-VC now*), in the background with a progress bar. About 4.5 GB download and about 8 GB of disk:
+  * a separate Python environment in `data/engines/seed-vc-venv` (so it can never break the main app),
+  * PyTorch 2.7.1 with CUDA 12.6 (CUDA 12.8 for RTX 50-series) from `download.pytorch.org`,
+  * pinned libraries from PyPI (`requirements-seedvc.txt`),
+  * the Seed-VC source at a pinned commit from GitHub (`data/engines/seed-vc`, checked against a checksum),
+  * the model files at pinned revisions from Hugging Face (`data/engines/seed-vc-hf`, sha256-checked).
+  The install log is `data/engines/seed-vc-install.log`; the engine's own log is `data/engines/seed-vc-worker.log`
+  (*Show log* in the Live tab). Seed-VC runs in its own background process that stays loaded while the app is open.
+  Live phrases use 12 diffusion steps and up to 15 s of the reference; test clips use 30 steps and up to 25 s.
+  Needs an NVIDIA driver 527.41+ (570+ for RTX 50-series), Python 3.10–3.13 and about 12 GB free disk.
+* **FreeVC** (Coqui) is the lighter fallback. It is used when there is no NVIDIA GPU, while Seed-VC is installing,
+  if the install fails, if Seed-VC stops working, or when you pick it. The app tells you in plain words when it
+  falls back; nothing fails silently. *Retry install* / *Retry Seed-VC* tries again.
+
+Seed-VC is licensed **GPL-3.0**. It is not bundled with this app; it is downloaded from the official repository on
+your computer when you choose to use it.
+
+**Reference clean-up.** For both engines the app prepares each voice's reference once (cached as
+`ref_prepared.wav` next to `ref.wav`, which is never changed): it keeps the best stretch of clean speech (up to
+25 s), shortens long pauses, trims silence and normalises loudness.
 
 **Headphones warning:** if the monitor plays through speakers your mic picks it up and you get a loud feedback squeal.
 Wear headphones, or switch the monitor off.
@@ -182,7 +210,10 @@ tab, falling back to the default browser only if the window cannot open), ffmpeg
 
 ## Project layout
 ```
-server.py        FastAPI backend: catalog, upload/ffmpeg, YouTube, XTTS, live WebSocket (FreeVC), audio routing API
+server.py        FastAPI backend: catalog, upload/ffmpeg, YouTube, XTTS, live WebSocket (Seed-VC / FreeVC), audio routing API
+seedvc_engine.py Seed-VC: GPU check, one-time installer, warm worker client, engine choice (Auto / Seed-VC / FreeVC)
+seedvc_worker.py Seed-VC inference process (runs in data/engines/seed-vc-venv)   requirements-seedvc.txt  its pins
+refprep.py       reference clean-up (best 10-25 s of speech, loudness) for both engines
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
 discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
 launcher.py      native desktop window (WebView2 / pywebview) + server; used by run.bat and the Windows exe
@@ -192,7 +223,7 @@ static/          single-page UI (HTML/CSS/JS, no CDN, works offline) + AudioWork
 run.sh run.bat   one-command launchers      requirements.txt
 updater.py release.py version.txt update_config.json manifest.json
 app.spec installer.iss build.bat windows/    Windows packaging kit
-data/            created at runtime: voices/, outputs/, tmp/ (not in the zip).
+data/            created at runtime: voices/, outputs/, tmp/, engines/ (Seed-VC) (not in the zip).
                  On the Windows exe, user data stays in %APPDATA%\VoiceCloneStudio
 ```
 

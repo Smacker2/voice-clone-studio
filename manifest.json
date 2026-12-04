@@ -1,10 +1,10 @@
 {
-  "version": "1.1.2",
-  "notes": "Stop button for test clip playback (original and converted), Preview toggles to Stop, Esc stops all audio.",
+  "version": "1.2.0",
+  "notes": "New stronger voice engine: Seed-VC on NVIDIA graphics cards for the live changer and test clips (installs once in the background, about 4.5 GB, FreeVC is used until it's ready). Voice engine selector in the footer (Auto / Seed-VC / FreeVC). Cleaner reference voices: the best 10-25 s of speech, normalised.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "95de5dd9b0274435aafaa6e64634326648b704fe081f1bf0f6d2cff55fcf91fd"
+      "sha256": "d36c14af30105ba527ac0ba5224dd040b5280803d2ef10111139deec3379d56a"
     },
     {
       "path": "app.spec",
@@ -40,7 +40,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "c1d4802f22a44e3f2ebfc57161267c5780314c188bbf9f715e0d555d6f35f1fb"
+      "sha256": "43ad8dde593ee439b318776f4c4b1317e99a3b14774e432b97ffb7c59f3356dc"
     },
     {
       "path": "launch-hidden.vbs",
@@ -51,8 +51,16 @@
       "sha256": "c7ef8469fa23434afa2ced62244eec2bb3ef85d4496f539990f3a4c15fdd8d27"
     },
     {
+      "path": "refprep.py",
+      "sha256": "b0f623f46260cebce8a3896f081e7beb6e5e58a02d26062f9fe79852f87d8358"
+    },
+    {
       "path": "release.py",
       "sha256": "7d20e512ccd1a5ecf0e1131d23e90c8a78eedfb86baa735281e4a38f70dcbde3"
+    },
+    {
+      "path": "requirements-seedvc.txt",
+      "sha256": "679047a75bb4ae8b4653a24e853be5e7353712436dfff85b36058f2b1d531000"
     },
     {
       "path": "requirements.txt",
@@ -67,12 +75,20 @@
       "sha256": "c59df3c78e683e79a5b585203c7a1f3de5d24e5d377f40f305da40678103b787"
     },
     {
+      "path": "seedvc_engine.py",
+      "sha256": "46cff8405661245789801e96cfecf240556dac23e7b0e58e0ebc7e5590f46e94"
+    },
+    {
+      "path": "seedvc_worker.py",
+      "sha256": "da7036663343525506ce2ec0f668d63f59f83446e2365233e74e2ee63740e7f8"
+    },
+    {
       "path": "server.py",
-      "sha256": "52990aa6fc18595af8981d76fa9e721e12929c206b47ebed027f715a832a6c4a"
+      "sha256": "7ab22c8681b6a2954acdb0817d45c70138b5c846046444ac2fa0462ae8df0b28"
     },
     {
       "path": "static/app.js",
-      "sha256": "8c64c174e1b655ffbe71a761c283aaabf16db5e0b5f8b1146295cf2a51fcfc17"
+      "sha256": "a3686862af015f08c16908518bd59967008ab0685cb1853a0ec4e0fe0763959b"
     },
     {
       "path": "static/favicon.ico",
@@ -88,11 +104,11 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "5af68c5046c16ca25d18f2b3dea1fb82fbe07bf47aa2ba438eef2ab9e1ed3363"
+      "sha256": "f33ef4499cc0e1cb56b220915546bf9f42b29371467245bf8d1e99f0f094d6bb"
     },
     {
       "path": "static/style.css",
-      "sha256": "da067ca499dce0a3bd9ef731e9c6116adcb1377c9d5b8ef74313edcffa2b0072"
+      "sha256": "6999b005d87332244f6a841302120d17a2df9584a2a3b973a6e0e6b6daad9073"
     },
     {
       "path": "static/worklet.js",
@@ -104,7 +120,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "77123b8e4bdbd54505bf6e8021527ac60281602a06fe307564532c4dba39dbca"
+      "sha256": "1e5b51cde515396a9fa762909cf8ca6584ccc564b325d2eebeea76175fe95c4d"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

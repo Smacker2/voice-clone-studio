@@ -1,0 +1,801 @@
+"""Seed-VC engine for Phantom Voices: GPU detection, one-time installer, warm worker client, engine choice.
+
+This module imports only the standard library at the top level, because the
+Seed-VC worker (running in its own venv) also imports it for the pinned
+versions below.
+
+Layout under the app's data folder (never touched by the auto-updater):
+  data/engines/seed-vc/            Seed-VC source at a pinned commit (from codeload.github.com)
+  data/engines/seed-vc-venv/       separate Python venv: CUDA torch + Seed-VC deps
+  data/engines/seed-vc-hf/         Hugging Face cache with the pinned checkpoints
+  data/engines/seed-vc-install.log installer log
+  data/engines/seed-vc-worker.log  worker log
+  data/engines/seed-vc-installed.json  written only after every step succeeded
+  data/engine-settings.json        {"engine": "auto" | "seedvc" | "freevc"}
+
+Seed-VC (https://github.com/Plachtaa/seed-vc) is licensed GPL-3.0. Phantom
+Voices downloads it on the user's computer at first use; it is not bundled.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+# --------------------------------------------------------------------------- pins
+INSTALL_VERSION = 1  # bump when any pin below changes; forces a re-install
+SEEDVC_COMMIT = "51383efd921027683c89e5348211d93ff12ac2a8"  # last commit before the repo was archived (2025-04-20)
+SEEDVC_ZIP_URL = f"https://codeload.github.com/Plachtaa/seed-vc/zip/{SEEDVC_COMMIT}"
+SEEDVC_LICENSE = "GPL-3.0"
+# sha256 over every .py/.yml/.yaml/.json file of the extracted tree (see tree_digest); independent of zip compression
+SEEDVC_TREE_DIGEST = "d587a08c0659d730c935ba1b83f45873902f36bc76971cf918b990a6d12e848d"
+
+TORCH_VERSION = "2.7.1"
+TORCHAUDIO_VERSION = "2.7.1"
+TORCH_INDEX = {  # official PyTorch wheel index
+    "cu126": "https://download.pytorch.org/whl/cu126",
+    "cu128": "https://download.pytorch.org/whl/cu128",
+}
+PYPI_INDEX = "https://pypi.org/simple"
+MIN_DRIVER = (527, 41)          # CUDA 12.x minor-version compatibility (Windows)
+MIN_DRIVER_BLACKWELL = (570, 0)  # RTX 50-series needs CUDA 12.8 + driver 570+
+SUPPORTED_PY = ((3, 10), (3, 11), (3, 12), (3, 13))
+MIN_FREE_GB = 12  # ~4.5 GB download, ~8 GB installed, plus room for unpacking
+
+HF_FILES = [
+    {"key": "dit_config", "repo": "Plachta/Seed-VC", "revision": "257283f9f41585055e8f858fba4fd044e5caed6e",
+     "file": "config_dit_mel_seed_uvit_whisper_small_wavenet.yml", "size": 2289, "sha256": None},
+    {"key": "campplus", "repo": "funasr/campplus", "revision": "e4b6ede7ce16997aff4ae69fbca1f0175e2afede",
+     "file": "campplus_cn_common.bin", "size": 28036335,
+     "sha256": "3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8"},
+    {"key": "bigvgan_config", "repo": "nvidia/bigvgan_v2_22khz_80band_256x", "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
+     "file": "config.json", "size": 1405, "sha256": None},
+    {"key": "whisper_config", "repo": "openai/whisper-small", "revision": "973afd24965f72e36ca33b3055d56a652f456b4d",
+     "file": "config.json", "size": 1967, "sha256": None},
+    {"key": "whisper_pre", "repo": "openai/whisper-small", "revision": "973afd24965f72e36ca33b3055d56a652f456b4d",
+     "file": "preprocessor_config.json", "size": 184990, "sha256": None},
+    {"key": "dit", "repo": "Plachta/Seed-VC", "revision": "257283f9f41585055e8f858fba4fd044e5caed6e",
+     "file": "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth", "size": 440312082,
+     "sha256": "8ec8841b20bb46df9f7e8e570a6946a4b87b940133c7f0e778487ff33841f720"},
+    {"key": "bigvgan", "repo": "nvidia/bigvgan_v2_22khz_80band_256x", "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
+     "file": "bigvgan_generator.pt", "size": 449228171,
+     "sha256": "e95ba25972d3de0628d99cd156e9315a9c018899bf739988959ebe3544080ced"},
+    {"key": "whisper", "repo": "openai/whisper-small", "revision": "973afd24965f72e36ca33b3055d56a652f456b4d",
+     "file": "model.safetensors", "size": 966995080,
+     "sha256": "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b"},
+]
+
+ALLOWED_HOSTS = {"github.com", "codeload.github.com", "huggingface.co", "download.pytorch.org",
+                 "pypi.org", "files.pythonhosted.org"}
+
+# Quality / speed presets. Speech VC: f0 conditioning OFF, cfg 0.7 (upstream default).
+LIVE_PARAMS = {"diffusion_steps": 12, "cfg_rate": 0.7, "length_adjust": 1.0, "max_ref_s": 15}
+TEST_PARAMS = {"diffusion_steps": 30, "cfg_rate": 0.7, "length_adjust": 1.0, "max_ref_s": 25}
+
+ENGINE_CHOICES = ("auto", "seedvc", "freevc")
+ENGINE_LABELS = {"seedvc": "Seed-VC", "freevc": "FreeVC"}
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def _popen_kw() -> dict:
+    return {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+# --------------------------------------------------------------------------- paths
+class Paths:
+    def __init__(self, data: Path, app_root: Path):
+        self.data = Path(data)
+        self.app_root = Path(app_root)
+        self.engines = self.data / "engines"
+        self.src = self.engines / "seed-vc"
+        self.venv = self.engines / "seed-vc-venv"
+        self.hf = self.engines / "seed-vc-hf"
+        self.install_log = self.engines / "seed-vc-install.log"
+        self.worker_log = self.engines / "seed-vc-worker.log"
+        self.marker = self.engines / "seed-vc-installed.json"
+        self.settings = self.data / "engine-settings.json"
+        self.requirements = self.app_root / "requirements-seedvc.txt"
+        self.worker_script = self.app_root / "seedvc_worker.py"
+
+    @property
+    def venv_python(self) -> Path:
+        if os.name == "nt":
+            return self.venv / "Scripts" / "python.exe"
+        return self.venv / "bin" / "python"
+
+
+# --------------------------------------------------------------------------- GPU detection
+def parse_nvidia_smi(text: str) -> list[dict]:
+    """Parse `nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader,nounits`."""
+    gpus = []
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        g = {"name": parts[0], "driver": parts[1], "memory_mb": None, "compute_cap": None}
+        if len(parts) > 2:
+            try:
+                g["memory_mb"] = int(float(parts[2]))
+            except ValueError:
+                pass
+        if len(parts) > 3:
+            try:
+                g["compute_cap"] = float(parts[3])
+            except ValueError:
+                pass
+        gpus.append(g)
+    return gpus
+
+
+def _version_tuple(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", v or "")[:2])
+    except ValueError:
+        return ()
+
+
+def detect_nvidia(runner=None) -> dict:
+    """Returns {"present": bool, "gpus": [...], "error": str|None}. Never raises."""
+    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=15, **_popen_kw()))
+    exe = shutil.which("nvidia-smi") if runner is None else "nvidia-smi"
+    if not exe and os.name == "nt":
+        cand = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
+        exe = str(cand) if cand.exists() else None
+    if not exe:
+        return {"present": False, "gpus": [], "error": "nvidia-smi not found (no NVIDIA driver installed)"}
+    q = "--query-gpu=name,driver_version,memory.total,compute_cap"
+    try:
+        r = run([exe, q, "--format=csv,noheader,nounits"])
+        if r.returncode != 0:  # very old drivers do not know compute_cap
+            r = run([exe, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"])
+        if r.returncode != 0:
+            return {"present": False, "gpus": [], "error": (r.stderr or r.stdout or "nvidia-smi failed").strip()[:300]}
+        gpus = parse_nvidia_smi(r.stdout)
+        return {"present": bool(gpus), "gpus": gpus, "error": None if gpus else "nvidia-smi listed no GPUs"}
+    except Exception as e:  # noqa: BLE001
+        return {"present": False, "gpus": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def choose_torch(gpu: dict) -> dict:
+    """Pick the CUDA torch build for the first GPU. {"ok", "variant", "index_url", "reason"}."""
+    if not gpu or not gpu.get("present") or not gpu.get("gpus"):
+        return {"ok": False, "reason": "No NVIDIA graphics card was found, so Seed-VC can't run here."}
+    g = gpu["gpus"][0]
+    cap = g.get("compute_cap")
+    drv = _version_tuple(g.get("driver", ""))
+    if cap is not None and cap < 5.0:
+        return {"ok": False, "reason": f"{g['name']} is too old for current PyTorch (compute capability {cap})."}
+    blackwell = cap is not None and cap >= 10.0
+    if not blackwell and re.search(r"RTX\s*50\d\d", g.get("name", ""), re.I):
+        blackwell = True
+    need = MIN_DRIVER_BLACKWELL if blackwell else MIN_DRIVER
+    if drv and drv < need:
+        return {"ok": False, "reason": (f"Your NVIDIA driver ({g.get('driver')}) is too old. Update it to "
+                                        f"{need[0]}.{need[1]:02d} or newer from nvidia.com, then try again.")}
+    mem = g.get("memory_mb")
+    variant = "cu128" if blackwell else "cu126"
+    return {"ok": True, "variant": variant, "index_url": TORCH_INDEX[variant], "gpu": g["name"],
+            "low_vram": bool(mem and mem < 4000),
+            "reason": f"{g['name']} (driver {g.get('driver')}) -> PyTorch {TORCH_VERSION}+{variant}"}
+
+
+# --------------------------------------------------------------------------- source download
+def assert_allowed(url: str) -> None:
+    u = urlparse(url)
+    if u.scheme != "https" or (u.hostname or "").lower() not in ALLOWED_HOSTS:
+        raise RuntimeError(f"Refusing to download from {url} (only https from official hosts is allowed)")
+
+
+def tree_digest(root: Path) -> str:
+    root = Path(root)
+    lines = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in {".py", ".yml", ".yaml", ".json"}:
+            rel = p.relative_to(root).as_posix()
+            if "__pycache__" in rel:
+                continue
+            lines.append(f"{rel}\0{hashlib.sha256(p.read_bytes()).hexdigest()}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def download_url(url: str, timeout: float = 120.0, progress=None, max_bytes: int = 300 * 1024 * 1024) -> bytes:
+    assert_allowed(url)
+
+    class _Redir(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            assert_allowed(newurl)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_Redir)
+    req = urllib.request.Request(url, headers={"User-Agent": "PhantomVoices-SeedVC-Installer"})
+    buf = io.BytesIO()
+    with opener.open(req, timeout=timeout) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            buf.write(chunk)
+            if buf.tell() > max_bytes:
+                raise RuntimeError("Download is larger than expected; stopped.")
+            if progress:
+                progress(buf.tell(), total)
+    return buf.getvalue()
+
+
+def extract_source(blob: bytes, dest: Path, expect_digest: str | None = None) -> str:
+    """Extract the codeload zip into dest (replacing it), verify the tree digest. Returns the digest."""
+    dest = Path(dest)
+    tmp = dest.with_name(dest.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names = z.namelist()
+        top = names[0].split("/")[0] + "/" if names else ""
+        for info in z.infolist():
+            name = info.filename
+            if not name.startswith(top):
+                continue
+            rel = name[len(top):]
+            if not rel or rel.endswith("/"):
+                continue
+            target = (tmp / rel).resolve()
+            if not str(target).startswith(str(tmp.resolve())):
+                raise RuntimeError(f"Unsafe path in archive: {name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+    digest = tree_digest(tmp)
+    if expect_digest and digest != expect_digest:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError("The Seed-VC source download did not match the pinned version (checksum mismatch).")
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+    return digest
+
+
+# --------------------------------------------------------------------------- python discovery
+def find_base_python(runner=None) -> tuple[list[str] | None, str]:
+    """Find a Python 3.10-3.13 to build the Seed-VC venv. Returns (command list, description)."""
+    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=30, **_popen_kw()))
+    cands: list[list[str]] = []
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    cands.append([base])
+    if os.name == "nt" and shutil.which("py"):
+        for v in ("3.12", "3.11", "3.13", "3.10"):
+            cands.append(["py", f"-{v}"])
+    for name in ("python3.12", "python3.11", "python3.13", "python3.10"):
+        w = shutil.which(name)
+        if w:
+            cands.append([w])
+    for c in cands:
+        ver = _py_version_cmd(c, run)
+        if ver and ver in SUPPORTED_PY:
+            return c, f"Python {ver[0]}.{ver[1]}"
+    return None, "No Python 3.10-3.13 found (Seed-VC's PyTorch build needs one of those)."
+
+
+def _py_version_cmd(cmd: list[str], run) -> tuple | None:
+    try:
+        r = run(cmd + ["-c", "import sys;print('%d.%d' % sys.version_info[:2])"])
+        if r.returncode == 0:
+            m = re.match(r"(\d+)\.(\d+)", (r.stdout or "").strip())
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+# --------------------------------------------------------------------------- installer
+STEPS = [
+    ("gpu", "Checking your NVIDIA graphics card"),
+    ("venv", "Creating a separate Python environment for Seed-VC"),
+    ("torch", "Installing PyTorch with CUDA (about 2.5 GB download)"),
+    ("deps", "Installing Seed-VC libraries"),
+    ("source", "Downloading Seed-VC (pinned version from GitHub)"),
+    ("models", "Downloading Seed-VC models (about 1.9 GB from Hugging Face)"),
+    ("verify", "Checking that the GPU works with Seed-VC"),
+]
+
+
+class Installer:
+    """One-time installer. State machine: idle -> running(step...) -> ready | error | unsupported.
+
+    All external effects go through self.run_cmd / self.fetch / self.detect so tests can mock them.
+    """
+
+    def __init__(self, paths: Paths, run_cmd=None, fetch=None, detect=None, find_python=None, free_gb=None):
+        self.p = paths
+        self.free_gb = free_gb or (lambda path: shutil.disk_usage(path).free / 1e9)
+        self.run_cmd = run_cmd or self._run_cmd
+        self.fetch = fetch or download_url
+        self.detect = detect or detect_nvidia
+        self.find_python = find_python or find_base_python
+        self._lock = threading.Lock()
+        self._thread = None
+        self.state = {"status": "idle", "step": None, "step_index": 0, "total_steps": len(STEPS),
+                      "message": None, "detail": None, "error": None, "progress": 0.0,
+                      "started": None, "finished": None, "gpu": None, "torch_variant": None}
+        if self.is_installed():
+            self.state.update(status="ready", message="Seed-VC is installed.", progress=1.0)
+
+    # ---- marker
+    def read_marker(self) -> dict | None:
+        try:
+            m = json.loads(self.p.marker.read_text(encoding="utf-8"))
+            return m if isinstance(m, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def is_installed(self) -> bool:
+        m = self.read_marker()
+        return bool(m and m.get("install_version") == INSTALL_VERSION and m.get("commit") == SEEDVC_COMMIT
+                    and self.p.venv_python.exists() and (self.p.src / "modules").is_dir())
+
+    # ---- logging
+    def log(self, msg: str) -> None:
+        self.p.engines.mkdir(parents=True, exist_ok=True)
+        with open(self.p.install_log, "a", encoding="utf-8", errors="replace") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg.rstrip() + "\n")
+
+    def _run_cmd(self, cmd: list[str], on_line=None, timeout: float = 3600) -> int:
+        self.log("$ " + " ".join(cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", **_popen_kw())
+        t0 = time.time()
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            self.log("  " + line.rstrip())
+            if on_line:
+                on_line(line.rstrip())
+            if time.time() - t0 > timeout:
+                proc.kill()
+                self.log("  (timed out)")
+                return 124
+        return proc.wait()
+
+    # ---- control
+    def start(self) -> bool:
+        with self._lock:
+            if self.state["status"] == "running":
+                return False
+            self.state.update(status="running", step=None, step_index=0, error=None, progress=0.0,
+                              message="Starting the Seed-VC install...", detail=None,
+                              started=time.time(), finished=None)
+            self._thread = threading.Thread(target=self._run, daemon=True, name="seedvc-install")
+            self._thread.start()
+            return True
+
+    def join(self, timeout=None):
+        if self._thread:
+            self._thread.join(timeout)
+
+    def public(self) -> dict:
+        s = dict(self.state)
+        s["installed"] = self.is_installed()
+        s["log_path"] = str(self.p.install_log)
+        s["steps"] = [{"id": k, "label": v} for k, v in STEPS]
+        return s
+
+    def _set_step(self, i: int):
+        key, label = STEPS[i]
+        self.state.update(step=key, step_index=i + 1, message=label + "...", detail=None,
+                          progress=round(i / len(STEPS), 3))
+        self.log(f"== Step {i + 1}/{len(STEPS)}: {label}")
+
+    def _fail(self, msg: str, status="error"):
+        self.log("ERROR: " + msg)
+        self.state.update(status=status, error=msg, finished=time.time(),
+                          message=("Seed-VC isn't available on this computer: " if status == "unsupported"
+                                   else "Seed-VC install failed: ") + msg)
+
+    def _run(self):
+        try:
+            self.log(f"===== Seed-VC install (commit {SEEDVC_COMMIT[:10]}, torch {TORCH_VERSION}) =====")
+            self.p.engines.mkdir(parents=True, exist_ok=True)
+            try:
+                self.p.marker.unlink()
+            except OSError:
+                pass
+
+            # 1. GPU
+            self._set_step(0)
+            gpu = self.detect()
+            self.state["gpu"] = gpu
+            self.log("GPU: " + json.dumps(gpu))
+            pick = choose_torch(gpu)
+            if not pick["ok"]:
+                return self._fail(pick["reason"], status="unsupported")
+            self.state["torch_variant"] = pick["variant"]
+            self.log(pick["reason"])
+            if not self.is_installed():
+                free = self.free_gb(self.p.engines)
+                self.log(f"Free disk space: {free:.1f} GB")
+                if free < MIN_FREE_GB:
+                    return self._fail(f"Seed-VC needs about {MIN_FREE_GB} GB of free disk space on the drive with the app "
+                                      f"folder, and only {free:.1f} GB is free. Free some space, then press Retry install.")
+
+            # 2. venv
+            self._set_step(1)
+            py = self.p.venv_python
+            if not py.exists():
+                base, desc = self.find_python()
+                if not base:
+                    return self._fail(desc, status="unsupported")
+                self.log("Base interpreter: " + " ".join(base) + f" ({desc})")
+                if self.run_cmd(base + ["-m", "venv", str(self.p.venv)]) != 0 or not py.exists():
+                    return self._fail("Could not create the Python environment. See the install log.")
+            pip = [str(py), "-m", "pip", "--disable-pip-version-check", "--no-input"]
+            self.run_cmd(pip + ["install", "--upgrade", "pip", "--index-url", PYPI_INDEX])  # best effort
+
+            # 3. torch (CUDA build from the official PyTorch index)
+            self._set_step(2)
+            self.state["message"] = f"Installing PyTorch {TORCH_VERSION} ({pick['variant']}, about 2.5 GB)..."
+
+            def pip_line(line):
+                m = re.search(r"(Downloading|Collecting|Installing collected packages|Successfully installed)\s*(.*)", line)
+                if m:
+                    self.state["detail"] = (m.group(1) + " " + m.group(2))[:140]
+            rc = self.run_cmd(pip + ["install", "--no-cache-dir", f"torch=={TORCH_VERSION}", f"torchaudio=={TORCHAUDIO_VERSION}",
+                                     "--index-url", pick["index_url"]], pip_line)
+            if rc != 0:
+                return self._fail("Installing PyTorch failed (network or disk space?). See the install log.")
+
+            # 4. deps from PyPI
+            self._set_step(3)
+            if not self.p.requirements.exists():
+                return self._fail("requirements-seedvc.txt is missing from the app folder.")
+            rc = self.run_cmd(pip + ["install", "-r", str(self.p.requirements), "--index-url", PYPI_INDEX,
+                                     "--only-binary", ":all:"], pip_line)
+            if rc != 0:
+                return self._fail("Installing the Seed-VC libraries failed. See the install log.")
+
+            # 5. source
+            self._set_step(4)
+
+            def dl_prog(done, total):
+                self.state["detail"] = f"{done / 1e6:.0f} MB" + (f" of {total / 1e6:.0f} MB" if total else "")
+            blob = self.fetch(SEEDVC_ZIP_URL, progress=dl_prog)
+            self.log(f"Downloaded {len(blob)} bytes, sha256 {hashlib.sha256(blob).hexdigest()}")
+            digest = extract_source(blob, self.p.src, SEEDVC_TREE_DIGEST)
+            self.log("Source tree digest OK: " + digest)
+
+            # 6. models
+            self._set_step(5)
+            fatal = {}
+
+            def model_line(line):
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    return
+                if ev.get("event") == "progress" and ev.get("file"):
+                    self.state["detail"] = f"{ev['done'] + 1}/{ev['total']}: {ev['repo']}/{ev['file']} ({ev.get('size_mb', 0)} MB)"
+                elif ev.get("event") == "fatal":
+                    fatal["error"] = ev.get("error")
+            rc = self.run_cmd([str(py), str(self.p.worker_script), "--download-only", "--src", str(self.p.src),
+                               "--hf-cache", str(self.p.hf)], model_line, timeout=6 * 3600)
+            if rc != 0:
+                return self._fail("Downloading the Seed-VC models failed: " + (fatal.get("error") or "see the install log."))
+
+            # 7. verify CUDA inside the new environment
+            self._set_step(6)
+            out = {}
+
+            def cuda_line(line):
+                if line.startswith("CUDA "):
+                    out["line"] = line
+            rc = self.run_cmd([str(py), "-c", "import torch;print('CUDA', torch.cuda.is_available(), torch.__version__)"], cuda_line)
+            if rc != 0 or "True" not in out.get("line", ""):
+                return self._fail("PyTorch was installed but can't use your GPU (" + out.get("line", "no output")
+                                  + "). Updating the NVIDIA driver usually fixes this.")
+
+            marker = {"install_version": INSTALL_VERSION, "commit": SEEDVC_COMMIT, "torch": TORCH_VERSION,
+                      "variant": pick["variant"], "gpu": pick.get("gpu"), "installed": time.time()}
+            self.p.marker.write_text(json.dumps(marker, indent=2), encoding="utf-8")
+            self.log("Install complete.")
+            self.state.update(status="ready", message="Seed-VC is installed and ready.", progress=1.0,
+                              finished=time.time(), step="done", detail=None)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            self.log(traceback.format_exc())
+            self._fail(f"{type(e).__name__}: {e}")
+
+
+# --------------------------------------------------------------------------- worker client
+class WorkerError(Exception):
+    pass
+
+
+class Worker:
+    """Keeps one Seed-VC worker process warm and sends it convert requests (serialised)."""
+
+    def __init__(self, paths: Paths, popen=None, start_timeout: float = 600.0):
+        self.p = paths
+        self.popen = popen or subprocess.Popen
+        self.start_timeout = start_timeout
+        self.proc = None
+        self.info: dict = {}
+        self.status = "stopped"   # stopped | starting | ready | error
+        self.error = None
+        self._lock = threading.Lock()
+        self._lines: "queue.Queue[str | None]" = queue.Queue()
+        self._next_id = 0
+
+    def public(self) -> dict:
+        return {"status": self.status, "error": self.error, **{k: v for k, v in self.info.items() if k != "event"}}
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _reader(self, stream):
+        for line in stream:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def _read_json(self, timeout: float) -> dict:
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                raise WorkerError("The Seed-VC worker did not answer in time.")
+            try:
+                line = self._lines.get(timeout=left)
+            except queue.Empty:
+                raise WorkerError("The Seed-VC worker did not answer in time.") from None
+            if line is None:
+                raise WorkerError("The Seed-VC worker stopped unexpectedly. See data/engines/seed-vc-worker.log.")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+
+    def start(self) -> dict:
+        with self._lock:
+            return self._start_locked()
+
+    def _start_locked(self) -> dict:
+        if self.alive() and self.status == "ready":
+            return self.info
+        self._kill()
+        self.status, self.error = "starting", None
+        self.p.engines.mkdir(parents=True, exist_ok=True)
+        logf = open(self.p.worker_log, "a", encoding="utf-8", errors="replace")
+        logf.write(time.strftime("\n===== %Y-%m-%d %H:%M:%S worker start\n"))
+        logf.flush()
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        env["TQDM_DISABLE"] = "1"
+        cmd = [str(self.p.venv_python), str(self.p.worker_script), "--src", str(self.p.src), "--hf-cache", str(self.p.hf)]
+        try:
+            self.proc = self.popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf, text=True,
+                                   encoding="utf-8", errors="replace", bufsize=1, env=env, **_popen_kw())
+        except Exception as e:  # noqa: BLE001
+            self.status, self.error = "error", f"Could not start the Seed-VC worker: {e}"
+            raise WorkerError(self.error) from e
+        self._lines = queue.Queue()
+        threading.Thread(target=self._reader, args=(self.proc.stdout,), daemon=True, name="seedvc-reader").start()
+        try:
+            ev = self._read_json(self.start_timeout)
+        except WorkerError as e:
+            self._kill()
+            self.status, self.error = "error", str(e)
+            raise
+        if ev.get("event") != "ready":
+            self._kill()
+            self.status, self.error = "error", "Seed-VC failed to load: " + str(ev.get("error") or ev)
+            raise WorkerError(self.error)
+        self.info = ev
+        self.status = "ready"
+        return ev
+
+    def convert(self, source: str, target: str, out: str, params: dict, timeout: float = 180.0) -> dict:
+        with self._lock:
+            if not (self.alive() and self.status == "ready"):
+                self._start_locked()
+            self._next_id += 1
+            rid = self._next_id
+            req = {"id": rid, "cmd": "convert", "source": str(source), "target": str(target), "out": str(out), **params}
+            try:
+                self.proc.stdin.write(json.dumps(req) + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as e:
+                self._kill()
+                self.status, self.error = "error", "The Seed-VC worker stopped unexpectedly."
+                raise WorkerError(self.error) from e
+            while True:
+                try:
+                    res = self._read_json(timeout)
+                except WorkerError as e:
+                    self._kill()
+                    self.status, self.error = "error", str(e)
+                    raise
+                if res.get("id") == rid:
+                    break
+            if not res.get("ok"):
+                raise WorkerError(res.get("error") or "Seed-VC conversion failed")
+            return res
+
+    def _kill(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        try:
+            if p.poll() is None:
+                try:
+                    p.stdin.write(json.dumps({"id": 0, "cmd": "shutdown"}) + "\n")
+                    p.stdin.flush()
+                    p.wait(timeout=2)
+                except Exception:  # noqa: BLE001
+                    p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def stop(self):
+        with self._lock:
+            self._kill()
+            self.status = "stopped"
+
+
+# --------------------------------------------------------------------------- engine choice
+def read_preference(paths: Paths) -> str:
+    try:
+        v = json.loads(paths.settings.read_text(encoding="utf-8")).get("engine", "auto")
+    except (OSError, ValueError, AttributeError):
+        v = "auto"
+    return v if v in ENGINE_CHOICES else "auto"
+
+
+def write_preference(paths: Paths, engine: str) -> str:
+    if engine not in ENGINE_CHOICES:
+        raise ValueError(f"engine must be one of {ENGINE_CHOICES}")
+    paths.data.mkdir(parents=True, exist_ok=True)
+    paths.settings.write_text(json.dumps({"engine": engine}), encoding="utf-8")
+    return engine
+
+
+def resolve_engine(pref: str, gpu_present: bool, installed: bool, install_status: str,
+                   runtime_failed: bool = False) -> dict:
+    """Pure decision function. Returns {"engine", "reason", "want_install", "notice"}.
+
+    engine        which engine converts right now ("seedvc" or "freevc")
+    want_install  True when the app should start the one-time Seed-VC install
+    notice        plain-language message when we fall back to FreeVC (None if not)
+    """
+    if pref == "freevc":
+        return {"engine": "freevc", "reason": "You chose FreeVC.", "want_install": False, "notice": None}
+    if not gpu_present:
+        notice = ("Seed-VC needs an NVIDIA graphics card, and none was found. Using FreeVC."
+                  if pref == "seedvc" else None)
+        return {"engine": "freevc", "reason": "No NVIDIA GPU found.", "want_install": False, "notice": notice}
+    if install_status == "unsupported":
+        return {"engine": "freevc", "reason": "Seed-VC can't run on this computer.", "want_install": False,
+                "notice": "Seed-VC can't run on this computer, so FreeVC is used. Open Voice engine for details."}
+    if not installed:
+        if install_status == "running":
+            return {"engine": "freevc", "reason": "Seed-VC is still installing.", "want_install": False,
+                    "notice": "Seed-VC is still installing, so FreeVC is used for now."}
+        if install_status == "error":
+            return {"engine": "freevc", "reason": "The Seed-VC install failed.", "want_install": False,
+                    "notice": "The Seed-VC install failed, so FreeVC is used. Open Voice engine to retry."}
+        return {"engine": "freevc", "reason": "Seed-VC isn't installed yet.", "want_install": True,
+                "notice": "Installing Seed-VC in the background (one time, about 4.5 GB). FreeVC is used until it's ready."}
+    if runtime_failed:
+        return {"engine": "freevc", "reason": "Seed-VC failed to run.", "want_install": False,
+                "notice": "Seed-VC stopped working, so FreeVC is used. Open Voice engine to retry."}
+    return {"engine": "seedvc", "reason": "NVIDIA GPU found and Seed-VC is installed.", "want_install": False,
+            "notice": None}
+
+
+class EngineManager:
+    """Glue between the server, the installer and the worker."""
+
+    MAX_FAILS = 2
+
+    def __init__(self, paths: Paths, installer: Installer | None = None, worker: Worker | None = None,
+                 detect=None):
+        self.p = paths
+        self.installer = installer or Installer(paths)
+        self.worker = worker or Worker(paths)
+        self._detect = detect or detect_nvidia
+        self._gpu = None
+        self._gpu_lock = threading.Lock()
+        self.fails = 0
+        self.last_error = None
+        self.last_engine = None
+        self.last_notice = None
+
+    def gpu(self) -> dict:
+        with self._gpu_lock:
+            if self._gpu is None:
+                self._gpu = self._detect()
+            return self._gpu
+
+    def preference(self) -> str:
+        return read_preference(self.p)
+
+    def set_preference(self, engine: str) -> dict:
+        write_preference(self.p, engine)
+        if engine == "freevc":
+            self.worker.stop()  # free the GPU memory
+        return self.resolve(start_install=False)
+
+    def resolve(self, start_install: bool = False) -> dict:
+        inst = self.installer
+        r = resolve_engine(self.preference(), bool(self.gpu().get("present")), inst.is_installed(),
+                           inst.state.get("status"), runtime_failed=self.fails >= self.MAX_FAILS)
+        if r["want_install"] and start_install:
+            inst.start()
+        return r
+
+    def retry(self) -> dict:
+        self.fails, self.last_error = 0, None
+        self.worker.status, self.worker.error = "stopped", None
+        if not self.installer.is_installed() and self.installer.state.get("status") != "running":
+            self.installer.start()
+        return self.resolve()
+
+    def warm(self) -> dict:
+        """Start (or reuse) the worker. Raises WorkerError on failure."""
+        try:
+            info = self.worker.start()
+            return info
+        except WorkerError as e:
+            self.fails = self.MAX_FAILS
+            self.last_error = str(e)
+            raise
+
+    def convert(self, source: str, target: str, out: str, purpose: str = "live") -> dict:
+        params = dict(LIVE_PARAMS if purpose == "live" else TEST_PARAMS)
+        try:
+            res = self.worker.convert(source, target, out, params)
+            self.fails = 0
+            return res
+        except WorkerError as e:
+            self.fails += 1
+            self.last_error = str(e)
+            raise
+
+    def public(self) -> dict:
+        r = self.resolve(start_install=False)
+        g = self.gpu()
+        return {
+            "preference": self.preference(), "choices": list(ENGINE_CHOICES), "labels": ENGINE_LABELS,
+            "active": r["engine"], "active_label": ENGINE_LABELS[r["engine"]], "reason": r["reason"],
+            "notice": r["notice"], "will_install": r["want_install"],
+            "gpu": {"present": bool(g.get("present")), "name": (g.get("gpus") or [{}])[0].get("name"),
+                    "error": g.get("error")},
+            "install": self.installer.public(), "worker": self.worker.public(),
+            "last_error": self.last_error, "fails": self.fails,
+            "seedvc": {"commit": SEEDVC_COMMIT, "license": SEEDVC_LICENSE, "torch": TORCH_VERSION,
+                       "live": LIVE_PARAMS, "test": TEST_PARAMS},
+        }
+
+
+def tail(path: Path, lines: int = 200) -> str:
+    try:
+        data = Path(path).read_bytes()[-200_000:]
+    except OSError:
+        return ""
+    return "\n".join(data.decode("utf-8", "replace").splitlines()[-lines:])

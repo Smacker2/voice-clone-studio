@@ -1,0 +1,16 @@
+# Seed-VC engine dependencies. Installed by the app into its OWN venv
+# (data/engines/seed-vc-venv), never into the main app venv.
+# torch==2.7.1 and torchaudio==2.7.1 (CUDA 12.6 or 12.8 build) are installed
+# first from https://download.pytorch.org by seedvc_engine.py.
+numpy==2.2.6
+scipy==1.15.3
+librosa==0.11.0
+soundfile==0.13.1
+munch==4.0.0
+einops==0.8.1
+transformers==4.46.3
+tokenizers==0.20.3
+safetensors==0.5.3
+huggingface-hub==0.30.2
+pyyaml==6.0.2
+matplotlib==3.10.3   # imported by the BigVGAN utils module

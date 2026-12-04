@@ -515,7 +515,7 @@
 
   // ------------------------------------------------------------ live voice changer
   let ws = null, liveCtx = null, liveStream = null, node = null, playCtx = null, browserGain = null, nextPlay = 0;
-  let sendBuf = [], lat = [], phrases = 0, running = false;
+  let sendBuf = [], lat = [], phrases = 0, running = false, liveEngine = "";
   function liveState(cls, text) { setPill($("liveState"), $("liveStateText"), cls, text); }
   function updateLiveBtn() { $("liveBtn").disabled = !running && !sample; }
   function liveErr(msg) { $("liveError").textContent = msg; $("liveError").hidden = !msg; }
@@ -547,13 +547,15 @@
       const m = JSON.parse(ev.data);
       if (m.type === "status") liveState("loading", m.message.length > 40 ? "Loading model…" : m.message);
       else if (m.type === "error") liveErr(m.message);
-      else if (m.type === "ready") { liveState("generating", "Live · listening"); startMic(); }
+      else if (m.type === "notice") engineNotice(m.message);
+      else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); startMic(); refreshEngine(); }
       else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
       else if (m.type === "phrase") {
         pending = m; phrases++; lat.push(m.latency_ms);
         $("latLast").textContent = (m.latency_ms / 1000).toFixed(1) + " s"; $("latConv").textContent = (m.convert_ms / 1000).toFixed(1) + " s";
         $("latAvg").textContent = (lat.reduce((a, b) => a + b, 0) / lat.length / 1000).toFixed(1) + " s"; $("phraseCount").textContent = phrases;
-        const li = document.createElement("li"); li.textContent = `#${m.seq}: ${m.input_s}s spoken → ${m.output_s}s converted · monitor ${m.delivered.monitor ? "✓" : "–"} · virtual mic ${m.delivered.virtual ? "✓" : "–"}`;
+        if (m.notice) engineNotice(m.notice);
+        const li = document.createElement("li"); li.textContent = `#${m.seq}: ${m.input_s}s spoken → ${m.output_s}s converted${m.engine ? " (" + (m.engine === "seedvc" ? "Seed-VC" : "FreeVC") + ")" : ""} · monitor ${m.delivered.monitor ? "✓" : "–"} · virtual mic ${m.delivered.virtual ? "✓" : "–"}`;
         $("phraseLog").prepend(li);
       }
     };
@@ -697,7 +699,9 @@
       });
       $("testPlayer").src = j.url + "?t=" + Date.now();
       $("testSaveBtn").href = j.url + "?download=1"; $("testSaveBtn").hidden = false;
-      $("testResultMeta").textContent = "“" + j.voice_name + "” · " + j.duration.toFixed(1) + " s, converted in " + j.seconds_taken + " s";
+      $("testResultMeta").textContent = "“" + j.voice_name + "” · " + j.duration.toFixed(1) + " s, converted in " + j.seconds_taken + " s" + (j.engine_label ? " with " + j.engine_label : "");
+      if (j.notice) engineNotice(j.notice);
+      refreshEngine();
       $("testResult").hidden = false;
       $("testPlayer").play().catch(() => {});
     } catch (e) {
@@ -723,6 +727,70 @@
     if (e.key === "Escape" && !["INPUT", "TEXTAREA"].includes((e.target.tagName || ""))) stopAllPlayback();
   });
   $("sampleError").addEventListener("x", () => {});
+
+  // ------------------------------------------------------------ voice engine (Seed-VC / FreeVC)
+  let engineTimer = 0, engineNoticeText = "", engineLogOpen = false;
+  function engineNotice(msg) { engineNoticeText = msg || ""; $("engineNotice").textContent = engineNoticeText; $("engineNotice").hidden = !engineNoticeText; }
+  function renderEngine(e) {
+    const inst = e.install || {}, w = e.worker || {};
+    if (document.activeElement !== $("engineSelect")) $("engineSelect").value = e.preference;
+    let active = e.active_label || e.active;
+    if (e.active === "seedvc" && w.status === "ready" && w.device) active += " · " + (w.gpu || w.device) + " (warm)";
+    else if (e.active === "seedvc" && w.status === "starting") active += " · loading…";
+    $("engineActive").textContent = active;
+    $("engineReason").textContent = e.reason ? "(" + e.reason + ")" : "";
+    if (!engineNoticeText && e.notice) { $("engineNotice").textContent = e.notice; $("engineNotice").hidden = false; }
+    else if (!engineNoticeText) $("engineNotice").hidden = true;
+    const installing = inst.status === "running";
+    $("engineInstall").hidden = !installing;
+    if (installing) {
+      $("engineStep").textContent = "Step " + inst.step_index + " of " + inst.total_steps + ": " + (inst.message || "");
+      $("engineBar").style.width = Math.round(((inst.step_index || 1) - 0.5) / inst.total_steps * 100) + "%";
+      $("engineDetail").textContent = inst.detail || "";
+    }
+    let err = "";
+    if (inst.status === "error" || inst.status === "unsupported") err = inst.message || inst.error || "";
+    else if (e.fails >= 2 && e.last_error) err = "Seed-VC stopped working: " + e.last_error;
+    $("engineError").textContent = err; $("engineError").hidden = !err;
+    const gpu = e.gpu && e.gpu.present;
+    const canInstall = gpu && !e.frozen && e.preference !== "freevc" && !installing && (!inst.installed || e.fails >= 2);
+    $("engineInstallBtn").hidden = !canInstall;
+    $("engineInstallBtn").textContent = inst.installed ? "Retry Seed-VC" : (inst.status === "error" || inst.status === "unsupported" ? "Retry install" : "Install Seed-VC now");
+    $("engineLogBtn").hidden = !(inst.started || inst.installed || w.status === "error" || inst.status === "error");
+    clearTimeout(engineTimer);
+    engineTimer = setTimeout(refreshEngine, installing || w.status === "starting" ? 1500 : 8000);
+    if (engineLogOpen) loadEngineLog();
+  }
+  async function refreshEngine() {
+    try { renderEngine(await api("/api/engine")); }
+    catch (e) { clearTimeout(engineTimer); engineTimer = setTimeout(refreshEngine, 8000); }
+  }
+  async function loadEngineLog() {
+    try {
+      const inst = await api("/api/engine/log?which=install"), wk = await api("/api/engine/log?which=worker");
+      $("engineLog").textContent = "Install log: " + inst.path + "\n" + (inst.text || "(empty)") +
+        "\n\nWorker log: " + wk.path + "\n" + (wk.text || "(empty)");
+      $("engineLog").scrollTop = $("engineLog").scrollHeight;
+    } catch (e) { $("engineLog").textContent = e.message; }
+  }
+  $("engineSelect").onchange = async () => {
+    engineNotice("");
+    try {
+      renderEngine(await api("/api/engine/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                      body: JSON.stringify({ engine: $("engineSelect").value }) }));
+      if (running) engineNotice("The new engine is used the next time you press Start live.");
+    } catch (e) { engineNotice(e.message); }
+  };
+  $("engineInstallBtn").onclick = async () => {
+    engineNotice("");
+    try { renderEngine(await api("/api/engine/install", { method: "POST" })); } catch (e) { engineNotice(e.message); }
+  };
+  $("engineLogBtn").onclick = () => {
+    engineLogOpen = !engineLogOpen; $("engineLog").hidden = !engineLogOpen;
+    $("engineLogBtn").textContent = engineLogOpen ? "Hide log" : "Show log";
+    if (engineLogOpen) loadEngineLog();
+  };
+  refreshEngine();
 
   // ------------------------------------------------------------ updates
   let updateBusy = false;

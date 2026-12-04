@@ -1,4 +1,4 @@
-"""Phantom Voices - local voice cloning (Coqui XTTS-v2) + live voice changer (FreeVC) with a web UI."""
+"""Phantom Voices - local voice cloning (Coqui XTTS-v2) + live voice changer (Seed-VC on NVIDIA GPUs, FreeVC fallback) with a web UI."""
 import os
 os.environ.setdefault("COQUI_TOS_AGREED", "1")  # accept the XTTS (CPML) license non-interactively
 
@@ -26,6 +26,8 @@ from pydantic import BaseModel
 
 import audio_out
 import discord_plugin
+import refprep
+import seedvc_engine
 import updater
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -83,6 +85,12 @@ def ffmpeg_ok() -> bool:
 
 router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
 discord_plugin.set_router(router)
+ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT))
+import atexit  # noqa: E402
+atexit.register(ENGINES.worker.stop)
+if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment with
+    ENGINES.installer.state.update(status="unsupported", error="Seed-VC needs the folder version of the app (run.bat).",
+                                   message="Seed-VC needs the folder version of the app (run.bat).")
 
 # ------------------------------------------------------------------ model state
 state = {"status": "loading", "message": "Starting...", "device": None, "error": None, "generating": False}
@@ -293,7 +301,18 @@ def status():
         "max_sample_seconds": MAX_SAMPLE_SECONDS, "youtube": yt_available(),
         "max_text_chars": MAX_TEXT_CHARS, "active_voice": get_active(), "frozen": FROZEN,
         "version": updater.read_version(_version_root()), "app_name": "Phantom Voices",
+        "engine": _engine_summary(),
     }
+
+
+def _engine_summary() -> dict:
+    try:
+        inst = ENGINES.installer.state
+        r = ENGINES.resolve(start_install=False)
+        return {"preference": ENGINES.preference(), "active": r["engine"], "install_status": inst.get("status"),
+                "worker_status": ENGINES.worker.status}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
 
 
 # ------------------------------------------------------------------ sample -> voice
@@ -754,7 +773,8 @@ class PhraseSegmenter:
 
 
 def convert_phrase(audio16k: np.ndarray, target_wav: Path):
-    """FreeVC: speech in the user's own voice -> same words in the target (cloned) voice. Returns (int16 array, sr)."""
+    """FreeVC: speech in the user's own voice -> same words in the target (cloned) voice. Returns (int16 array, sr).
+    Kept as the FreeVC engine; use convert_audio() to go through the engine selector."""
     import soundfile as sf
     vc = ensure_vc()
     src = TMP / f"live_{uuid.uuid4().hex[:8]}.wav"
@@ -769,6 +789,48 @@ def convert_phrase(audio16k: np.ndarray, target_wav: Path):
         out = out / peak
     sr = int(getattr(getattr(vc, "synthesizer", None), "output_sample_rate", 0) or 24000)
     return (out * 32767).astype(np.int16), sr
+
+
+def _seedvc_convert(audio16k: np.ndarray, target_wav: Path, purpose: str):
+    import soundfile as sf
+    tag = uuid.uuid4().hex[:8]
+    src = TMP / f"svc_in_{tag}.wav"
+    out = TMP / f"svc_out_{tag}.wav"
+    try:
+        sf.write(str(src), audio16k, LIVE_IN_SR, subtype="PCM_16")
+        res = ENGINES.convert(str(src), str(target_wav), str(out), purpose=purpose)
+        y, sr = sf.read(str(out), dtype="float32", always_2d=True)
+    finally:
+        src.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+    y = y.mean(axis=1)
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    if peak > 1.0:
+        y = y / peak
+    return (y * 32767).astype(np.int16), int(sr), res
+
+
+def convert_audio(audio16k: np.ndarray, target_wav: Path, purpose: str = "live", engine: str | None = None):
+    """Convert with the selected engine. Returns (int16 pcm, sr, info).
+
+    info = {"engine": "seedvc"|"freevc", "engine_label", "notice": plain-language fallback message or None}.
+    engine: force an engine for this call (a live session keeps the one it started with)."""
+    ref = refprep.prepared_ref(target_wav)
+    notice = None
+    if engine is None:
+        r = ENGINES.resolve(start_install=True)
+        engine, notice = r["engine"], r["notice"]
+    if engine == "seedvc":
+        try:
+            pcm, sr, res = _seedvc_convert(audio16k, ref, purpose)
+            ENGINES.last_engine, ENGINES.last_notice = "seedvc", None
+            return pcm, sr, {"engine": "seedvc", "engine_label": "Seed-VC", "notice": None,
+                             "engine_seconds": res.get("seconds")}
+        except seedvc_engine.WorkerError as e:
+            notice = f"Seed-VC failed ({e}). Used FreeVC for this clip."
+    pcm, sr = convert_phrase(audio16k, ref)
+    ENGINES.last_engine, ENGINES.last_notice = "freevc", notice
+    return pcm, sr, {"engine": "freevc", "engine_label": "FreeVC", "notice": notice}
 
 
 # ------------------------------------------------------------------ live test clip (record, then play back in the selected voice)
@@ -842,24 +904,25 @@ class TestConvertReq(BaseModel):
 
 @app.post("/api/live-test/{rid}/convert")
 async def live_test_convert(rid: str, req: TestConvertReq):
-    """Convert a cached test recording with the selected catalog voice (FreeVC, same as live mode)."""
+    """Convert a cached test recording with the selected catalog voice, using the same engine choice as live mode."""
     d = _test_dir(rid)
     src = d / "original.wav"
     if not src.exists():
         raise HTTPException(404, "Test recording not found (it may have expired). Please record again.")
-    if vc_state.get("status") == "error":
-        raise HTTPException(503, "The voice-conversion model failed to load: " + (vc_state.get("error") or "unknown error"))
     vid = req.voice_id or get_active()
     if not vid:
         raise HTTPException(400, "No voice is selected. Add or select a voice in Your voices, then play the test back.")
     target = voice_ref(vid)
+    planned = ENGINES.resolve(start_install=False)["engine"]
+    if planned == "freevc" and vc_state.get("status") == "error":
+        raise HTTPException(503, "The voice-conversion model failed to load: " + (vc_state.get("error") or "unknown error"))
     # let the UI know if this is the first (slow) load
-    if _vc is None and vc_state.get("status") != "ready":
+    if planned == "freevc" and _vc is None and vc_state.get("status") != "ready":
         vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...")
     audio = _load_mono(src)
     t0 = time.time()
     try:
-        pcm, sr = await run_in_threadpool(convert_phrase, audio, target)
+        pcm, sr, info = await run_in_threadpool(convert_audio, audio, target, "test")
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Conversion failed: {type(e).__name__}: {e}")
     out = d / f"converted-{valid_id(vid)}.wav"
@@ -872,6 +935,9 @@ async def live_test_convert(rid: str, req: TestConvertReq):
         "seconds_taken": round(time.time() - t0, 1),
         "voice_id": vid,
         "voice_name": meta.get("name") or vid,
+        "engine": info["engine"],
+        "engine_label": info["engine_label"],
+        "notice": info.get("notice"),
     }
 
 
@@ -900,6 +966,7 @@ async def ws_live(ws: WebSocket):
     q: asyncio.Queue = asyncio.Queue()
     voice_ref_path = None
     seq = 0
+    session_engine = "freevc"
 
     async def worker():
         nonlocal seq
@@ -911,7 +978,7 @@ async def ws_live(ws: WebSocket):
             seq += 1
             t_conv = time.time()
             try:
-                pcm, sr = await run_in_threadpool(convert_phrase, audio, voice_ref_path)
+                pcm, sr, info = await run_in_threadpool(convert_audio, audio, voice_ref_path, "live", session_engine)
             except Exception as e:  # noqa: BLE001
                 await ws.send_json({"type": "error", "message": f"Conversion failed: {type(e).__name__}: {e}"})
                 continue
@@ -920,7 +987,8 @@ async def ws_live(ws: WebSocket):
             latency_ms = (time.time() - t_end) * 1000 + SILENCE_END_MS * 0  # time since the last voiced audio arrived
             await ws.send_json({"type": "phrase", "seq": seq, "convert_ms": round(conv_ms), "latency_ms": round(latency_ms),
                                 "input_s": round(len(audio) / LIVE_IN_SR, 2), "output_s": round(len(pcm) / sr, 2),
-                                "sr": sr, "delivered": delivered, "bytes": int(pcm.nbytes)})
+                                "sr": sr, "delivered": delivered, "bytes": int(pcm.nbytes),
+                                "engine": info["engine"], "notice": info.get("notice")})
             await ws.send_bytes(pcm.tobytes())
 
     task = None
@@ -939,13 +1007,27 @@ async def ws_live(ws: WebSocket):
                         voice_ref_path = voice_ref(vid)
                     except HTTPException as e:
                         await ws.send_json({"type": "error", "message": e.detail}); continue
-                    await ws.send_json({"type": "status", "message": vc_state["message"] if vc_state["status"] != "ready" else "Voice changer ready", "state": "loading"})
-                    try:
-                        await run_in_threadpool(ensure_vc)
-                    except Exception as e:  # noqa: BLE001
-                        await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
+                    plan = ENGINES.resolve(start_install=True)
+                    session_engine = plan["engine"]
+                    if plan.get("notice"):
+                        await ws.send_json({"type": "notice", "message": plan["notice"]})
+                    if session_engine == "seedvc":
+                        await ws.send_json({"type": "status", "state": "loading",
+                                            "message": "Loading Seed-VC on your GPU (about 20-60 s the first time)..."})
+                        try:
+                            await run_in_threadpool(ENGINES.warm)
+                        except Exception as e:  # noqa: BLE001
+                            session_engine = "freevc"
+                            await ws.send_json({"type": "notice", "message": f"Seed-VC could not start ({e}). Using FreeVC instead."})
+                    if session_engine == "freevc":
+                        await ws.send_json({"type": "status", "message": vc_state["message"] if vc_state["status"] != "ready" else "Voice changer ready", "state": "loading"})
+                        try:
+                            await run_in_threadpool(ensure_vc)
+                        except Exception as e:  # noqa: BLE001
+                            await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
                     task = asyncio.create_task(worker())
                     await ws.send_json({"type": "ready", "voice_id": vid, "backend": router.backend,
+                                        "engine": session_engine, "engine_label": seedvc_engine.ENGINE_LABELS[session_engine],
                                         "mode": "Live (voice conversion, near-live, phrase by phrase)"})
                 elif data.get("type") == "voice":      # switch voice mid-session
                     try:
@@ -969,6 +1051,50 @@ async def ws_live(ws: WebSocket):
             except Exception:  # noqa: BLE001
                 task.cancel()
 
+
+
+# ------------------------------------------------------------------ voice engine (Seed-VC / FreeVC)
+class EngineSettingsReq(BaseModel):
+    engine: str
+
+
+@app.get("/api/engine")
+def engine_status():
+    return {**ENGINES.public(), "frozen": FROZEN, "freevc": vc_state}
+
+
+@app.post("/api/engine/settings")
+def engine_settings(req: EngineSettingsReq):
+    if req.engine not in seedvc_engine.ENGINE_CHOICES:
+        raise HTTPException(400, "Engine must be auto, seedvc or freevc.")
+    ENGINES.set_preference(req.engine)
+    if req.engine == "seedvc":  # an explicit choice starts the one-time install right away
+        ENGINES.resolve(start_install=True)
+    return engine_status()
+
+
+@app.post("/api/engine/install")
+def engine_install():
+    """Start (or retry) the one-time Seed-VC install, and clear a previous runtime failure."""
+    if FROZEN:
+        raise HTTPException(400, "Seed-VC needs the folder version of the app (run.bat).")
+    if not ENGINES.gpu().get("present"):
+        raise HTTPException(400, "Seed-VC needs an NVIDIA graphics card, and none was found.")
+    ENGINES.retry()
+    return engine_status()
+
+
+@app.get("/api/engine/log")
+def engine_log(which: str = "install"):
+    p = ENGINES.p.worker_log if which == "worker" else ENGINES.p.install_log
+    return {"path": str(p), "text": seedvc_engine.tail(p, 300)}
+
+
+def _engine_bg_detect():
+    try:
+        ENGINES.gpu()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ------------------------------------------------------------------ version, updates, stale-server shutdown
@@ -1168,6 +1294,7 @@ def serve(open_browser=True, block=True):
     if not ffmpeg_ok():
         print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
     threading.Thread(target=load_model, daemon=True).start()
+    threading.Thread(target=_engine_bg_detect, daemon=True, name="pv-gpu-detect").start()
     if open_browser and os.environ.get("NO_BROWSER") != "1":
         threading.Thread(target=_open_browser, daemon=True).start()
     print(f"Phantom Voices on http://{HOST}:{PORT}")

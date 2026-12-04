@@ -1,0 +1,389 @@
+"""Seed-VC inference worker for Phantom Voices.
+
+Runs inside its OWN virtual environment (data/engines/seed-vc-venv) so its
+torch/transformers versions can never break the main app. The main app talks
+to it over stdin/stdout with one JSON object per line:
+
+  -> {"id": 1, "cmd": "convert", "source": "in.wav", "target": "ref.wav", "out": "out.wav",
+      "diffusion_steps": 25, "cfg_rate": 0.7, "length_adjust": 1.0, "max_ref_s": 25}
+  <- {"id": 1, "ok": true, "sr": 22050, "seconds": 1.23, "out": "out.wav"}
+  -> {"id": 2, "cmd": "ping"}            <- {"id": 2, "ok": true, ...}
+  -> {"id": 3, "cmd": "shutdown"}
+
+On start it prints {"event": "ready", ...} or {"event": "fatal", "error": ...}.
+Everything else (library prints, warnings) goes to stderr, which the app saves
+to data/engines/seed-vc-worker.log.
+
+  python seedvc_worker.py --download-only   fetch + verify the pinned model files, then exit
+
+Model: Seed-VC v1 "seed-uvit-whisper-small-wavenet" (zero-shot speech VC,
+f0 conditioning off, Whisper-small content encoder, BigVGAN 22 kHz vocoder).
+Seed-VC is GPL-3.0 (https://github.com/Plachtaa/seed-vc).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import seedvc_engine as pins  # noqa: E402  (stdlib-only module with the pinned versions)
+
+PROTO = None  # real stdout, reserved for protocol lines
+
+
+def emit(obj: dict) -> None:
+    PROTO.write(json.dumps(obj) + "\n")
+    PROTO.flush()
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    sys.stderr.flush()
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_models(cache_dir: str, progress=None) -> dict:
+    """Download (or reuse) every pinned file; verify sha256 where we know it. Returns {key: local_path}."""
+    from huggingface_hub import hf_hub_download
+    out = {}
+    total = len(pins.HF_FILES)
+    for i, f in enumerate(pins.HF_FILES):
+        if progress:
+            progress(i, total, f)
+        path = hf_hub_download(repo_id=f["repo"], filename=f["file"], revision=f["revision"], cache_dir=cache_dir)
+        want = f.get("sha256")
+        if want:
+            marker = path + ".pv-verified"
+            # hf cache files are symlinks/copies; cache the verification by size+mtime
+            st = os.stat(path)
+            sig = f"{want}:{st.st_size}:{int(st.st_mtime)}"
+            ok = False
+            try:
+                ok = Path(marker).read_text() == sig
+            except OSError:
+                pass
+            if not ok:
+                got = _sha256(path)
+                if got != want:
+                    raise RuntimeError(f"Checksum mismatch for {f['repo']}/{f['file']}: got {got}, expected {want}")
+                try:
+                    Path(marker).write_text(sig)
+                except OSError:
+                    pass
+        out[f["key"]] = path
+    if progress:
+        progress(total, total, None)
+    return out
+
+
+def _install_dac_shim() -> None:
+    """Seed-VC imports dac.nn.quantize.VectorQuantize at module level, but only uses it when
+    vector_quantize=True, which the speech model does not. The real descript-audio-codec package
+    pulls in ~30 heavy packages (tensorboard, old protobuf, ...), so register a tiny stand-in
+    unless the real one is installed."""
+    import importlib.util
+    import types
+    if importlib.util.find_spec("dac") is not None:
+        return
+
+    class VectorQuantize:  # noqa: D401
+        def __init__(self, *a, **k):
+            raise RuntimeError("VectorQuantize (descript-audio-codec) is not installed; this Seed-VC config needs it")
+
+    pkg = types.ModuleType("dac")
+    pkg.__path__ = []
+    nn = types.ModuleType("dac.nn")
+    nn.__path__ = []
+    quant = types.ModuleType("dac.nn.quantize")
+    quant.VectorQuantize = VectorQuantize
+    pkg.nn, nn.quantize = nn, quant
+    sys.modules.update({"dac": pkg, "dac.nn": nn, "dac.nn.quantize": quant})
+
+
+class SeedVC:
+    def __init__(self, src_dir: str, cache_dir: str, device: str = "auto", fp16: bool = True):
+        import torch
+        sys.path.insert(0, src_dir)
+        os.chdir(src_dir)  # Seed-VC uses a few relative paths
+        self.torch = torch
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+        self.fp16 = bool(fp16) and self.device.type == "cuda"
+        files = fetch_models(cache_dir)
+
+        import yaml
+        _install_dac_shim()
+        from modules.commons import build_model, load_checkpoint, recursive_munch
+        from modules.audio import mel_spectrogram
+
+        config = yaml.safe_load(open(files["dit_config"], "r", encoding="utf-8"))
+        model_params = recursive_munch(config["model_params"])
+        model_params.dit_type = "DiT"
+        model = build_model(model_params, stage="DiT")
+        _orig_load = torch.load
+
+        def _trusted_load(*a, **k):  # pinned, checksum-verified checkpoints that predate weights_only
+            k.setdefault("weights_only", False)
+            return _orig_load(*a, **k)
+        torch.load = _trusted_load
+        try:
+            model, _, _, _ = load_checkpoint(model, None, files["dit"], load_only_params=True,
+                                             ignore_modules=[], is_distributed=False)
+        finally:
+            torch.load = _orig_load
+        for key in model:
+            model[key].eval()
+            model[key].to(self.device)
+        model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+        self.model = model
+        self.sr = int(config["preprocess_params"]["sr"])
+        self.hop = int(config["preprocess_params"]["spect_params"]["hop_length"])
+
+        from modules.campplus.DTDNN import CAMPPlus
+        camp = CAMPPlus(feat_dim=80, embedding_size=192)
+        camp.load_state_dict(torch.load(files["campplus"], map_location="cpu", weights_only=True))
+        self.campplus = camp.eval().to(self.device)
+
+        from modules.bigvgan import bigvgan
+        bigvgan_dir = str(Path(files["bigvgan"]).parent)
+        voc = bigvgan.BigVGAN.from_pretrained(bigvgan_dir, use_cuda_kernel=False)
+        voc.remove_weight_norm()
+        self.vocoder = voc.eval().to(self.device)
+
+        from transformers import AutoFeatureExtractor, WhisperModel
+        whisper_dir = str(Path(files["whisper"]).parent)
+        wdtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        wm = WhisperModel.from_pretrained(whisper_dir, torch_dtype=wdtype).to(self.device)
+        del wm.decoder
+        self.whisper = wm.eval()
+        self.whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_dir)
+
+        sp = config["preprocess_params"]["spect_params"]
+        self.mel_args = {
+            "n_fft": sp["n_fft"], "win_size": sp["win_length"], "hop_size": sp["hop_length"],
+            "num_mels": sp["n_mels"], "sampling_rate": self.sr, "fmin": sp.get("fmin", 0),
+            "fmax": None if sp.get("fmax", "None") == "None" else 8000, "center": False,
+        }
+        self._mel = mel_spectrogram
+        self._ref_cache: dict = {}
+
+    # ---------------------------------------------------------------- helpers
+    def to_mel(self, x):
+        return self._mel(x, **self.mel_args)
+
+    def semantic(self, waves_16k):
+        torch = self.torch
+        inputs = self.whisper_fe([waves_16k.squeeze(0).cpu().numpy()], return_tensors="pt",
+                                 return_attention_mask=True, sampling_rate=16000)
+        feats = self.whisper._mask_input_features(inputs.input_features, attention_mask=inputs.attention_mask).to(self.device)
+        with torch.no_grad():
+            out = self.whisper.encoder(feats.to(self.whisper.encoder.dtype), head_mask=None,
+                                       output_attentions=False, output_hidden_states=False, return_dict=True)
+        s = out.last_hidden_state.to(torch.float32)
+        return s[:, :waves_16k.size(-1) // 320 + 1]
+
+    def semantic_long(self, w16):
+        torch = self.torch
+        if w16.size(-1) <= 16000 * 30:
+            return self.semantic(w16)
+        overlap = 5
+        parts, buf, pos = [], None, 0
+        while pos < w16.size(-1):
+            if buf is None:
+                chunk = w16[:, pos:pos + 16000 * 30]
+            else:
+                chunk = torch.cat([buf, w16[:, pos:pos + 16000 * (30 - overlap)]], dim=-1)
+            s = self.semantic(chunk)
+            parts.append(s if pos == 0 else s[:, 50 * overlap:])
+            buf = chunk[:, -16000 * overlap:]
+            pos += 30 * 16000 if pos == 0 else chunk.size(-1) - 16000 * overlap
+        return torch.cat(parts, dim=1)
+
+    def load_wav(self, path: str, sr: int):
+        import librosa
+        y, _ = librosa.load(path, sr=sr, mono=True)
+        return y
+
+    def reference(self, target: str, max_ref_s: float):
+        """Prompt condition, mel and speaker style for a reference clip; cached per file version."""
+        torch = self.torch
+        st = os.stat(target)
+        key = (os.path.abspath(target), st.st_size, int(st.st_mtime), round(float(max_ref_s), 1))
+        hit = self._ref_cache.get(key)
+        if hit is not None:
+            return hit
+        import torchaudio
+        ref = self.load_wav(target, self.sr)[: int(self.sr * max_ref_s)]
+        ref = torch.tensor(ref).unsqueeze(0).float().to(self.device)
+        ref16 = torchaudio.functional.resample(ref, self.sr, 16000)
+        s_ori = self.semantic(ref16)
+        mel2 = self.to_mel(ref.float())
+        len2 = torch.LongTensor([mel2.size(2)]).to(self.device)
+        feat2 = torchaudio.compliance.kaldi.fbank(ref16, num_mel_bins=80, dither=0, sample_frequency=16000)
+        feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
+        style2 = self.campplus(feat2.unsqueeze(0))
+        prompt, *_ = self.model.length_regulator(s_ori, ylens=len2, n_quantizers=3, f0=None)
+        val = (prompt, mel2, style2)
+        if len(self._ref_cache) > 8:
+            self._ref_cache.clear()
+        self._ref_cache[key] = val
+        return val
+
+    def convert(self, source: str, target: str, out: str, diffusion_steps: int = 25, cfg_rate: float = 0.7,
+                length_adjust: float = 1.0, max_ref_s: float = 25.0) -> dict:
+        import numpy as np
+        import soundfile as sf
+        import torchaudio
+        torch = self.torch
+        t0 = time.time()
+        with torch.no_grad():
+            prompt, mel2, style2 = self.reference(target, max_ref_s)
+            src = self.load_wav(source, self.sr)
+            src_t = torch.tensor(src).unsqueeze(0).float().to(self.device)
+            src16 = torchaudio.functional.resample(src_t, self.sr, 16000)
+            s_alt = self.semantic_long(src16)
+            mel = self.to_mel(src_t.float())
+            tlen = torch.LongTensor([int(mel.size(2) * length_adjust)]).to(self.device)
+            cond, *_ = self.model.length_regulator(s_alt, ylens=tlen, n_quantizers=3, f0=None)
+
+            max_ctx = self.sr // self.hop * 30
+            max_src = max(64, max_ctx - mel2.size(2))
+            overlap_frames = 16
+            overlap_wave = overlap_frames * self.hop
+            chunks, prev, done = [], None, 0
+            while done < cond.size(1):
+                piece = cond[:, done:done + max_src]
+                last = done + max_src >= cond.size(1)
+                cat = torch.cat([prompt, piece], dim=1)
+                with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.fp16):
+                    vc = self.model.cfm.inference(cat, torch.LongTensor([cat.size(1)]).to(self.device),
+                                                  mel2, style2, None, int(diffusion_steps),
+                                                  inference_cfg_rate=float(cfg_rate))
+                    vc = vc[:, :, mel2.size(-1):]
+                wave = self.vocoder(vc.float()).squeeze()[None, :]
+                w = wave[0].float().cpu().numpy()
+                if prev is None:
+                    if last:
+                        chunks.append(w)
+                        break
+                    chunks.append(w[:-overlap_wave])
+                else:
+                    head = w if last else w[:-overlap_wave]
+                    head = head.copy()
+                    n = min(overlap_wave, len(head))
+                    fade_out = np.cos(np.linspace(0, np.pi / 2, overlap_wave)) ** 2
+                    fade_in = np.cos(np.linspace(np.pi / 2, 0, overlap_wave)) ** 2
+                    head[:n] = head[:n] * fade_in[:n] + (prev * fade_out)[:n]
+                    chunks.append(head)
+                    if last:
+                        break
+                prev = w[-overlap_wave:]
+                done += vc.size(2) - overlap_frames
+            y = np.concatenate(chunks).astype(np.float32) if chunks else np.zeros(0, np.float32)
+        peak = float(np.max(np.abs(y))) if len(y) else 0.0
+        if peak > 0.99:
+            y = y * (0.99 / peak)
+        sf.write(out, y, self.sr, subtype="PCM_16")
+        return {"sr": self.sr, "seconds": round(time.time() - t0, 3), "out": out, "samples": int(len(y))}
+
+
+def main(argv=None) -> int:
+    global PROTO
+    p = argparse.ArgumentParser()
+    p.add_argument("--src", required=True, help="Seed-VC source folder (pinned commit)")
+    p.add_argument("--hf-cache", required=True, help="Hugging Face cache folder for the checkpoints")
+    p.add_argument("--device", default="auto")
+    p.add_argument("--no-fp16", action="store_true")
+    p.add_argument("--download-only", action="store_true")
+    args = p.parse_args(argv)
+
+    PROTO = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+    os.dup2(2, 1)  # anything a library prints goes to the log, never into the protocol stream
+    sys.stdout = sys.stderr
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+    if args.download_only:
+        try:
+            def prog(i, n, f):
+                emit({"event": "progress", "done": i, "total": n,
+                      "file": (f or {}).get("file"), "repo": (f or {}).get("repo"),
+                      "size_mb": round(((f or {}).get("size") or 0) / 1e6)})
+            fetch_models(args.hf_cache, prog)
+            emit({"event": "downloaded"})
+            return 0
+        except Exception as e:  # noqa: BLE001
+            log(traceback.format_exc())
+            emit({"event": "fatal", "error": f"{type(e).__name__}: {e}"})
+            return 2
+
+    t0 = time.time()
+    try:
+        eng = SeedVC(args.src, args.hf_cache, args.device, fp16=not args.no_fp16)
+        import torch
+        info = {"event": "ready", "device": str(eng.device), "fp16": eng.fp16, "load_s": round(time.time() - t0, 1),
+                "torch": torch.__version__, "cuda": bool(torch.cuda.is_available())}
+        if eng.device.type == "cuda":
+            info["gpu"] = torch.cuda.get_device_name(0)
+        emit(info)
+    except Exception as e:  # noqa: BLE001
+        log(traceback.format_exc())
+        emit({"event": "fatal", "error": f"{type(e).__name__}: {e}"})
+        return 2
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        rid = req.get("id")
+        cmd = req.get("cmd")
+        if cmd == "shutdown":
+            emit({"id": rid, "ok": True})
+            break
+        if cmd == "ping":
+            emit({"id": rid, "ok": True, "device": str(eng.device)})
+            continue
+        if cmd != "convert":
+            emit({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
+            continue
+        try:
+            res = eng.convert(req["source"], req["target"], req["out"],
+                              diffusion_steps=int(req.get("diffusion_steps", 25)),
+                              cfg_rate=float(req.get("cfg_rate", 0.7)),
+                              length_adjust=float(req.get("length_adjust", 1.0)),
+                              max_ref_s=float(req.get("max_ref_s", 25)))
+            emit({"id": rid, "ok": True, **res})
+        except Exception as e:  # noqa: BLE001
+            log(traceback.format_exc())
+            oom = "out of memory" in str(e).lower()
+            emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}", "oom": oom})
+            if oom:
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

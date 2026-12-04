@@ -476,7 +476,7 @@ def test_real_server_version_and_shutdown():
         if not ready:
             ok("real server started", False, "timeout")
             return
-        ok("real /api/version", ver.get("version") == "1.1.0" and ver.get("name") == "Phantom Voices", str(ver))
+        ok("real /api/version", ver.get("version") == updater.read_version(ROOT) and ver.get("name") == "Phantom Voices", str(ver))
         token_path = data / "shutdown-token.txt"
         ok("shutdown token written", token_path.is_file())
         token = token_path.read_text().strip()

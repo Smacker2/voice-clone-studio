@@ -171,7 +171,7 @@
     <section class="card">
       <div class="card-head">
         <span class="num">⚡</span>
-        <div><h2>Live voice changer</h2><p><b>Near-live, not instant:</b> your voice is converted phrase by phrase. After each short pause (about half a second) the phrase is converted to the active voice and played back. Expect roughly 1–4 seconds of delay on a normal CPU.</p></div>
+        <div><h2>Live voice changer</h2><p><b>Near-live, not instant:</b> your voice is converted phrase by phrase. After each short pause (about half a second) the phrase is converted to the active voice and played back. The delay depends on your computer: with FreeVC on a CPU it is roughly 1–4 seconds; Seed-VC on an NVIDIA graphics card is heavier per phrase but runs on the GPU.</p></div>
         <span class="chip active-voice" data-active-voice>Active voice: —</span>
       </div>
       <div class="live-top">
@@ -190,7 +190,25 @@
       </div>
       <div class="note error" id="liveError" hidden></div>
       <ul class="phrases" id="phraseLog"></ul>
-      <p class="hint">Model: FreeVC voice conversion (runs on this computer). The first time you press Start it downloads about 0.9 GB. Microphone access works on <code>http://127.0.0.1</code> / <code>localhost</code> or https only.</p>
+      <div class="engine-panel" id="enginePanel">
+        <div class="engine-head">
+          <b>Voice engine:</b> <span id="engineActive">checking…</span>
+          <span class="muted" id="engineReason"></span>
+        </div>
+        <div class="note info" id="engineNotice" hidden></div>
+        <div class="engine-install" id="engineInstall" hidden>
+          <div class="muted" id="engineStep"></div>
+          <div class="eprog"><div class="ebar" id="engineBar"></div></div>
+          <div class="muted small" id="engineDetail"></div>
+        </div>
+        <div class="note error" id="engineError" hidden></div>
+        <div class="engine-actions">
+          <button type="button" class="btn small" id="engineInstallBtn" hidden>Install Seed-VC</button>
+          <button type="button" class="btn small ghost" id="engineLogBtn" hidden>Show log</button>
+        </div>
+        <pre class="engine-log" id="engineLog" hidden></pre>
+        <p class="hint" id="engineHint">Seed-VC (a stronger model that usually sounds closer to the target voice) runs on NVIDIA graphics cards and is installed once, about 4.5 GB download. FreeVC is the lighter fallback. Everything runs on this computer. Microphone access works on <code>http://127.0.0.1</code> / <code>localhost</code> or https only.</p>
+      </div>
 
       <div class="test-clip" id="testClip">
         <h3>Try a test clip</h3>
@@ -286,8 +304,15 @@
       <span id="versionLabel">Version …</span>
       <button type="button" class="btn small" id="checkUpdateBtn">Check for updates</button>
       <label class="auto-upd"><input type="checkbox" id="autoUpdateToggle" checked> Auto-install updates</label>
+      <label class="engine-sel">Voice engine
+        <select id="engineSelect" aria-label="Voice engine for the live changer and test clips">
+          <option value="auto">Auto</option>
+          <option value="seedvc">Seed-VC (NVIDIA GPU)</option>
+          <option value="freevc">FreeVC</option>
+        </select>
+      </label>
     </div>
-    <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial). Only clone voices you have permission to use.</p>
+    <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0, downloaded on first use). Only clone voices you have permission to use.</p>
   </footer>
 </main>
 <script src="app.js"></script>
