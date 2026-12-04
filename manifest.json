@@ -1,6 +1,6 @@
 {
-  "version": "1.2.0",
-  "notes": "New stronger voice engine: Seed-VC on NVIDIA graphics cards for the live changer and test clips (installs once in the background, about 4.5 GB, FreeVC is used until it's ready). Voice engine selector in the footer (Auto / Seed-VC / FreeVC). Cleaner reference voices: the best 10-25 s of speech, normalised.",
+  "version": "1.2.1",
+  "notes": "Fix Seed-VC install checksum failure on Windows (case-insensitive file sort).",
   "files": [
     {
       "path": "README.md",
@@ -40,7 +40,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "43ad8dde593ee439b318776f4c4b1317e99a3b14774e432b97ffb7c59f3356dc"
+      "sha256": "f1eaaac3a1f8bece7525972dd877852e2e9c1c7a1301a1c5ddcc84352a301915"
     },
     {
       "path": "launch-hidden.vbs",
@@ -76,7 +76,7 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "46cff8405661245789801e96cfecf240556dac23e7b0e58e0ebc7e5590f46e94"
+      "sha256": "0fbd8d6290332e03c589207e4e50177c62c04cfdef2fbd0e234dfe192742ace9"
     },
     {
       "path": "seedvc_worker.py",
@@ -120,7 +120,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "1e5b51cde515396a9fa762909cf8ca6584ccc564b325d2eebeea76175fe95c4d"
+      "sha256": "6cf4e084b47f33c9b02ef79279d157833868f8f70514169a768be353ee328fea"
     },
     {
       "path": "windows/AFTER_INSTALL.txt",

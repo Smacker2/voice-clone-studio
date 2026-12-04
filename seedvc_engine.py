@@ -202,7 +202,9 @@ def assert_allowed(url: str) -> None:
 def tree_digest(root: Path) -> str:
     root = Path(root)
     lines = []
-    for p in sorted(root.rglob("*")):
+    # Sort by the case-sensitive path parts. Sorting Path objects directly is case-insensitive
+    # on Windows, which changed the order (and so the digest) for names like BigVGAN vs bigvgan.
+    for p in sorted(root.rglob("*"), key=lambda q: q.relative_to(root).parts):
         if p.is_file() and p.suffix.lower() in {".py", ".yml", ".yaml", ".json"}:
             rel = p.relative_to(root).as_posix()
             if "__pycache__" in rel:
