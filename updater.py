@@ -671,6 +671,8 @@ def iter_shippable(root: Path):
             continue
         if path.suffix.lower() not in ALLOWED_EXTS:
             continue
+        if rel.as_posix() == "manifest.json":
+            continue  # the manifest cannot contain its own hash
         # hidden files except .gitignore
         if any(part.startswith(".") and part != ".gitignore" for part in rel.parts):
             continue

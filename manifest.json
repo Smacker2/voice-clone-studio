@@ -1,6 +1,6 @@
 {
   "version": "1.1.0",
-  "notes": "Phantom Voices 1.1.0: auto-updates, desktop window, Discord plugin, test-clip playback, app icon, and the Phantom Voices name. Saved voices stay in their existing folders.",
+  "notes": "Phantom Voices 1.1.0",
   "files": [
     {
       "path": "README.md",
@@ -49,10 +49,6 @@
     {
       "path": "launcher.py",
       "sha256": "dc9625c4a10529a78f7979a675278df565f40209c0bb0f99ed463575d45f3312"
-    },
-    {
-      "path": "manifest.json",
-      "sha256": "169cd6ea88eb1cd90b38ee4e2b121c919521b802aee3beca3f08a9cf1dc9864c"
     },
     {
       "path": "release.py",
@@ -104,7 +100,7 @@
     },
     {
       "path": "updater.py",
-      "sha256": "67201fa7878b80477ac60632348909c1de457d7605394211c2f53b154db2dd65"
+      "sha256": "cd0969eee739e5a526cfcc608a7d11fe2e0cd5c9752bcb877ef270c2d8fd8292"
     },
     {
       "path": "version.txt",
