@@ -315,6 +315,26 @@ forces a backend.
 * Speak in the style you want to hear (calm → calm). Re-record if the first clone sounds off; results vary by voice.
 
 
+## New in 1.4.7
+
+### Mic sensitivity
+A **Mic sensitivity** section (Settings → Live & hotkey, the Live panel, and next to **Try a test clip**) lets you
+raise a quiet microphone and tell the app when you are talking:
+
+* **Input gain** (0 to +24 dB) boosts your microphone *before* voice detection and conversion, with a soft limiter
+  so it does not clip. This is separate from the virtual-mic **Mic boost** (the Discord feed, after conversion).
+* **Voice detection** is a threshold slider: lower is more sensitive. The threshold is drawn as a line on the live
+  input meter so you can see where your voice sits.
+* **Auto-calibrate** listens to about 3 seconds of silence, then about 3 seconds of talking, and sets the gain and
+  the threshold from your noise floor and speaking level.
+* Optional toggles for the browser’s **echo cancellation**, **noise suppression** and **automatic gain control**.
+  AGC is on by default (it helps a quiet mic). Noise suppression can duck or thin a quiet voice; turn it off if the
+  app is missing you.
+
+The default detection threshold is a little more sensitive than in 1.4.6. Settings apply immediately to streaming
+mode, phrase mode and test-clip conversion, without restarting Live. Streaming also keeps a 200 ms pre-roll and a
+300 ms hangover so word starts and endings are not cut off.
+
 ## New in 1.4.6
 
 ### Streaming live mode (default)
@@ -520,6 +540,7 @@ windowframe.py   custom title bar support: settings, js_api, DWM colouring, safe
 seedvc_train.py  Seed-VC fine-tune process (runs in data/engines/seed-vc-venv; fp16 + GradScaler, checkpoints)
 portability.py   1.4.3 Export / Import voice (.pvoice: manifest, hashes, safe unpacking) and the sync-folder scan
 hotkey.py        1.4.3 live effect on/off (bypass) and the global hotkey (Windows RegisterHotKey)
+mic_sens.py      1.4.7 input gain, soft limiter, voice-detection threshold and auto-calibration
 uninstall.py     1.4.3 Clean Uninstall: plan (with safety checks), uninstall_mode.json marker, archive + verify, helper script
 amd_gpu.py       1.4.3 AMD GPU detection and "coming in 1.5.0" notice (no AMD backend yet)
 bugreport.py     1.4.3 data/logs (rotating app.log, crash files), Report a bug zip and the prefilled GitHub issue link

@@ -114,8 +114,13 @@ LIVE_REF_LABELS = {"full": "Full (15 s)", "medium": "Medium (10 s)", "short": "S
 VOICE_SETTINGS_DEFAULTS = {"pitch_mode": "auto", "pitch_manual": 0.0, "live_quality": "balanced", "test_quality": "max",
                            "live_ref": "full", "device": "auto", "tier": "auto",
                            "live_mode": "stream", "stream_preset": "balanced",
-                           "mic_boost_db": 0.0, "vmic_normalize": True, "comfort_noise": False}
+                           "mic_boost_db": 0.0, "vmic_normalize": True, "comfort_noise": False,
+                           "input_gain_db": 0.0, "vad_threshold": 0.008,
+                           "noise_suppression": True, "auto_gain_control": True, "echo_cancellation": True}
 MIC_BOOST_RANGE = (-12.0, 18.0)   # dB, virtual-mic "Mic boost" slider (1.4.6)
+INPUT_GAIN_RANGE = (0.0, 24.0)    # dB, real-mic input gain before VAD / conversion (1.4.7)
+VAD_THRESHOLD_RANGE = (0.002, 0.08)  # RMS; lower = more sensitive. Default 0.008 was 0.012 before 1.4.7.
+LEVEL_SCALE = 6.0                 # meter position = min(1, rms * LEVEL_SCALE)
 
 # Streaming live mode (1.4.6): block-by-block conversion while you talk. Presets live in live_stream.py (main app);
 # the names are repeated here because this module must stay importable by the worker without numpy.
@@ -927,7 +932,19 @@ class VoiceSettings:
                 out["mic_boost_db"] = round(max(MIC_BOOST_RANGE[0], min(MIC_BOOST_RANGE[1], b)), 1)
         except (TypeError, ValueError):
             pass
-        for k in ("vmic_normalize", "comfort_noise"):
+        try:
+            g = float(d.get("input_gain_db", 0.0))
+            if g == g:
+                out["input_gain_db"] = round(max(INPUT_GAIN_RANGE[0], min(INPUT_GAIN_RANGE[1], g)), 1)
+        except (TypeError, ValueError):
+            pass
+        try:
+            th = float(d.get("vad_threshold", out["vad_threshold"]))
+            if th == th and th > 0:
+                out["vad_threshold"] = float(max(VAD_THRESHOLD_RANGE[0], min(VAD_THRESHOLD_RANGE[1], th)))
+        except (TypeError, ValueError):
+            pass
+        for k in ("vmic_normalize", "comfort_noise", "noise_suppression", "auto_gain_control", "echo_cancellation"):
             if isinstance(d.get(k), bool):
                 out[k] = d[k]
         return out
@@ -963,7 +980,7 @@ class VoiceSettings:
                 raise ValueError("live_mode must be stream or phrase")
             if k == "stream_preset" and v not in STREAM_PRESET_NAMES:
                 raise ValueError("stream_preset must be low, balanced or smooth")
-            if k in ("vmic_normalize", "comfort_noise") and not isinstance(v, bool):
+            if k in ("vmic_normalize", "comfort_noise", "noise_suppression", "auto_gain_control", "echo_cancellation") and not isinstance(v, bool):
                 raise ValueError(f"{k} must be true or false")
             if k == "mic_boost_db":
                 try:
@@ -972,6 +989,20 @@ class VoiceSettings:
                     raise ValueError("mic_boost_db must be a number") from None
                 if f != f:
                     raise ValueError("mic_boost_db must be a number")
+            if k == "input_gain_db":
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError("input_gain_db must be a number") from None
+                if f != f:
+                    raise ValueError("input_gain_db must be a number")
+            if k == "vad_threshold":
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError("vad_threshold must be a number") from None
+                if f != f or f <= 0:
+                    raise ValueError("vad_threshold must be a number")
             if k == "pitch_manual":
                 try:
                     f = float(v)
@@ -997,7 +1028,11 @@ class VoiceSettings:
                 "labels": dict(QUALITY_LABELS), "max_shift": MAX_PITCH_SHIFT,
                 "live_ref_s": dict(LIVE_REF_S), "live_ref_labels": dict(LIVE_REF_LABELS),
                 "live_modes": list(LIVE_MODES), "stream_presets": list(STREAM_PRESET_NAMES),
-                "mic_boost_range": list(MIC_BOOST_RANGE)}
+                "mic_boost_range": list(MIC_BOOST_RANGE),
+                "input_gain_range": list(INPUT_GAIN_RANGE),
+                "vad_threshold_range": list(VAD_THRESHOLD_RANGE),
+                "level_scale": LEVEL_SCALE,
+                "threshold_level": min(1.0, max(0.0, float(self.get()["vad_threshold"]) * LEVEL_SCALE))}
 
 
 def valid_device_pref(v) -> bool:

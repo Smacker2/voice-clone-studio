@@ -115,8 +115,15 @@ dialog h3{margin:0 0 8px}.dlg-actions{display:flex;gap:10px;justify-content:flex
 .banner.big{font-size:15px;padding:14px 18px}
 .live-top{margin:6px 0 14px}
 .meter-row{display:flex;align-items:center;gap:12px}
-.levelbar{flex:1;height:12px;background:var(--deep);border-radius:99px;overflow:hidden;border:1px solid var(--line)}
-.levelbar div{height:100%;width:0;background:linear-gradient(90deg,var(--ok),var(--warn),var(--err));transition:width .06s}
+.levelbar{flex:1;height:12px;background:var(--deep);border-radius:99px;overflow:visible;border:1px solid var(--line);position:relative}
+.levelbar-track{height:100%;border-radius:99px;overflow:hidden}
+.levelbar div,.levelbar-fill{height:100%;width:0;background:linear-gradient(90deg,var(--ok),var(--warn),var(--err));transition:width .06s}
+.levelbar-thresh{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;left:4.8%;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);border-radius:1px;pointer-events:none;z-index:1}
+.mic-sens{margin:12px 0 6px;padding:12px 14px;background:var(--card2);border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column;gap:8px}
+.mic-sens h3,.mic-sens h4{margin:0}
+.mic-meter-row{display:flex;align-items:center;gap:10px}
+.mic-meter-row .levelbar{flex:1}
+.calib-status{min-height:1.3em}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
 @media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}}
 .stats div{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column}

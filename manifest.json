@@ -1,10 +1,10 @@
 {
-  "version": "1.4.6",
-  "notes": "Streaming live mode: your voice is converted while you talk (about 0.75 s delay on an RTX 2070 Super), with Low / Balanced / Smooth latency presets, a live delay and keeping-up readout, and automatic step-down. Phrase mode is still available. Discord: the virtual mic is loudness-normalised with a Mic boost slider and written on every cable channel. Voices can now have a picture.",
+  "version": "1.4.7",
+  "notes": "Mic sensitivity: input gain (0 to +24 dB, with a soft limiter), a voice-detection threshold drawn on the live input meter, Auto-calibrate (3 s quiet then 3 s talking), and toggles for the browser\u2019s noise suppression, automatic gain control and echo cancellation. Settings apply immediately to streaming, phrase mode and test clips. The default detection threshold is a little more sensitive, and streaming keeps a 200 ms pre-roll and a 300 ms hangover so word starts and endings are not cut off.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "0e6d56fda3b25740f02a08fa1c7933cd7f0d2cdb2addeedfc93c3dbf031b3b76"
+      "sha256": "8e2dae24b39b2e3000979a1ac329d9f32129fccd90d63761c5ff5549d3838fce"
     },
     {
       "path": "amd_gpu.py",
@@ -60,7 +60,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "4d3680db79384b581037ea24db5e0d1f1683ef75966c6bb346a60cb49b0b3f89"
+      "sha256": "9403b6d23cd6a165e9e3dbb942685b6b165253b4ca77b2aed918ad11f57b1c80"
     },
     {
       "path": "launch-hidden.vbs",
@@ -76,7 +76,7 @@
     },
     {
       "path": "live_stream.py",
-      "sha256": "00bc955127f6c2a09b3a27e37dfbbd298513b998b22dd702a14f1e84096b054a"
+      "sha256": "510b2b1597fa919b2525355764f7188c525c895c50889c9c1018800eefe443c9"
     },
     {
       "path": "loudness.py",
@@ -89,6 +89,10 @@
     {
       "path": "mic_default.py",
       "sha256": "3f5db1ec58a5cd7dc2b422bfb4f25f7bdbafc61b13ae722c7e695ed1fd708154"
+    },
+    {
+      "path": "mic_sens.py",
+      "sha256": "3b4e71321d0e81f88a8cb802d78d54811159d8d4181c369b7592f3798cbceca7"
     },
     {
       "path": "model_host.py",
@@ -128,7 +132,7 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "6fd74bfe36a11268c3f4084df70154093f4ad1872d78e72690c93f2731637842"
+      "sha256": "f1e6ae5474e8a1a7fd6a016016b2852411d3bca8220b996b2e38b3a72f6f604a"
     },
     {
       "path": "seedvc_train.py",
@@ -140,11 +144,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "56b1c3084f47cc8081aabf43f1e283848d3dae6c7a7df57d5fb2ad71ed18309a"
+      "sha256": "03adf3a9622899e85f5538b86ed88563e00eadbf06aacec26f90ef2fe0e87438"
     },
     {
       "path": "static/app.js",
-      "sha256": "1cc7768d56d43b989f2f4990b8c8d130446d2efc81f0b7abb518de6cf894ab65"
+      "sha256": "47ef7615502ba2c5bfa63e7a72c57b32135d45450335fce4dfb550a4d6aa591e"
     },
     {
       "path": "static/favicon.ico",
@@ -160,7 +164,7 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "cf3277f25fb28e6499c203b0fa4aec182e8fd20bc620a7f5ebd03dfbb860220a"
+      "sha256": "2f204b13dd4f9bf4480504caf9c3f8b0b51aa33d3f711aca61645496c9f38d84"
     },
     {
       "path": "static/micpick.js",
@@ -168,7 +172,7 @@
     },
     {
       "path": "static/style.css",
-      "sha256": "0b3ddef8898e33046aface091b76612ea00a3efd07890e7b9ccd814b0353f3ec"
+      "sha256": "519081fc76e44c5d405d27261273387c6a52cde5d59eeb160b25b7b0fa7af003"
     },
     {
       "path": "static/worklet.js",
@@ -192,7 +196,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "563d5c80c54e77e2f8454ecd5c14388f9ab3af77edc73b6f4736ada64527952c"
+      "sha256": "794d9bfd2d064be2041cba080923b3e39ba3bec84c35794780482852b5f4007e"
     },
     {
       "path": "voice_trainer.py",

@@ -197,10 +197,11 @@ def test_gate():
     conv.push(speechy(g.block_s * 2))
     while conv.step() is not None:
         pass
-    ok("gate: speech is converted", eng.calls == 2, eng.calls)
+    # 1.4.7 pre-roll: the silent block just before speech is also converted so a word start is not cut off
+    ok("gate: speech is converted (plus the pre-roll block before it)", eng.calls == 3, eng.calls)
     conv.push(np.zeros(g.block_16k, np.float32))
     conv.step()
-    ok("gate: hangover keeps the word ending", eng.calls == 3, eng.calls)
+    ok("gate: hangover keeps the word ending", eng.calls == 4, eng.calls)
 
 
 # ----------------------------------------------------------------------------- jitter buffer / resampler

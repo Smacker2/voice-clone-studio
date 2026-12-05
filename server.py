@@ -35,6 +35,7 @@ import memory_manager as mm
 import model_host
 import seedvc_engine
 import live_stream
+import mic_sens
 import avatar as avatar_mod
 import voice_trainer as trainer
 import library as library_mod
@@ -142,6 +143,9 @@ def _mic_restore_if_idle():
 
 if not os.environ.get("VCS_SKIP_MIC"):
     threading.Thread(target=MIC.recover_on_start, daemon=True, name="mic-recover").start()  # app was killed last time?
+
+# 1.4.7: real-mic input gain + voice-detection threshold, applied before VAD / conversion (live and test clips)
+MICIN = mic_sens.MicSettings()
 
 _LAZY_XTTS_MSG = "Loads the first time you generate speech (frees its memory again when idle)"
 _LAZY_VC_MSG = "Not loaded yet (loads the first time you use Live)"
@@ -945,12 +949,12 @@ FRAME = 480            # 30 ms @ 16 kHz
 SILENCE_END_MS = 450   # pause that ends a phrase
 MIN_SPEECH_MS = 250
 MAX_PHRASE_S = 8.0
-PREROLL_FRAMES = 7
+PREROLL_FRAMES = 7     # ~210 ms of audio kept before the first voiced frame (word starts)
 
 
 class PhraseSegmenter:
     """Energy-gate VAD: splits a continuous 16 kHz stream into phrases at pauses."""
-    def __init__(self):
+    def __init__(self, threshold: float | None = None):
         self.buf = np.zeros(0, dtype=np.float32)
         self.noise = 0.004
         self.in_speech = False
@@ -960,9 +964,14 @@ class PhraseSegmenter:
         self.preroll = []
         self.voiced_frames = 0
         self.last_voiced_ts = 0.0
+        self.threshold_rms = mic_sens.clamp_threshold(
+            mic_sens.DEFAULT_THRESHOLD if threshold is None else threshold)
+
+    def set_threshold(self, rms: float) -> None:
+        self.threshold_rms = mic_sens.clamp_threshold(rms)
 
     def threshold(self):
-        return max(0.012, self.noise * 3.5)
+        return float(self.threshold_rms)
 
     def feed(self, x: np.ndarray):
         """Returns (list of finished phrases as float32 arrays with their end timestamps, current level 0..1)."""
@@ -993,7 +1002,7 @@ class PhraseSegmenter:
                     if self.voiced_frames * FRAME * 1000 / LIVE_IN_SR >= MIN_SPEECH_MS:
                         done.append((np.concatenate(self.phrase), self.last_voiced_ts))
                     self.in_speech, self.phrase, self.voiced_run, self.voiced_frames = False, [], 0, 0
-        return done, min(1.0, level * 6)
+        return done, mic_sens.display_level(level)
 
 
 def convert_phrase(audio16k: np.ndarray, target_wav: Path):
@@ -1236,7 +1245,7 @@ async def live_test_convert(rid: str, req: TestConvertReq):
     # let the UI know if this is the first (slow) load
     if planned == "freevc" and not VC.loaded and vc_state.get("status") != "ready":
         vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...")
-    audio = _load_mono(src)
+    audio = MICIN.process(_load_mono(src))
     t0 = time.time()
     try:
         pcm, sr, info = await run_in_threadpool(convert_audio, audio, target, "test")
@@ -1720,23 +1729,33 @@ async def ws_live(ws: WebSocket):
                     else:
                         router.play(raw16.copy(), LIVE_IN_SR, chunk_id="bypass")
                     lvl = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
-                    await ws.send_json({"type": "level", "level": round(min(1.0, lvl * 6), 3), "speaking": False, "bypass": True})
+                    await ws.send_json({"type": "level", "level": round(mic_sens.display_level(lvl), 3),
+                                        "threshold": round(mic_sens.threshold_display(MICIN.threshold), 3),
+                                        "speaking": False, "bypass": True})
                     continue
                 if was_bypass[0]:
                     was_bypass[0] = False
                     if streamer is not None:
                         streamer.flush()
                     await ws.send_json({"type": "fx", **LIVEFX.public()})
+                # 1.4.7: input gain + limiter run before the gate and the converter; settings can change mid-session
+                x = MICIN.process(x)
                 if streamer is not None:
+                    streamer.conv.gate.set_threshold(MICIN.threshold)
                     streamer.push(x)
                     now = time.time()
                     if now - last_level[0] >= 0.1:     # 40 ms packets: ten level updates a second are plenty
                         last_level[0] = now
                         lvl = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
-                        await ws.send_json({"type": "level", "level": round(min(1.0, lvl * 6), 3), "speaking": streamer.speaking})
+                        await ws.send_json({"type": "level", "level": round(mic_sens.display_level(lvl), 3),
+                                            "threshold": round(mic_sens.threshold_display(MICIN.threshold), 3),
+                                            "speaking": streamer.speaking})
                     continue
+                seg.set_threshold(MICIN.threshold)
                 phrases, level = seg.feed(x)
-                await ws.send_json({"type": "level", "level": round(level, 3), "speaking": seg.in_speech})
+                await ws.send_json({"type": "level", "level": round(level, 3),
+                                    "threshold": round(mic_sens.threshold_display(MICIN.threshold), 3),
+                                    "speaking": seg.in_speech})
                 for p in phrases:
                     await q.put(p)
     except WebSocketDisconnect:
@@ -1900,6 +1919,11 @@ class VoiceSettingsReq(BaseModel):
     mic_boost_db: float | None = None   # 1.4.6: virtual-mic boost (dB)
     vmic_normalize: bool | None = None  # 1.4.6: loudness-normalise the virtual mic
     comfort_noise: bool | None = None   # 1.4.6: very quiet noise floor on the virtual mic (off by default)
+    input_gain_db: float | None = None  # 1.4.7: real-mic gain before VAD / conversion (0..+24 dB)
+    vad_threshold: float | None = None  # 1.4.7: energy-gate RMS; lower = more sensitive
+    noise_suppression: bool | None = None
+    auto_gain_control: bool | None = None
+    echo_cancellation: bool | None = None
 
 
 def _apply_vmic_settings() -> None:
@@ -1912,7 +1936,50 @@ def _apply_vmic_settings() -> None:
         pass
 
 
+def _apply_mic_settings() -> None:
+    """Push input gain / voice-detection threshold so a running Live session picks them up on the next packet."""
+    try:
+        MICIN.apply_dict(ENGINES.settings.get())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 _apply_vmic_settings()
+_apply_mic_settings()
+
+
+class MicCalibrateReq(BaseModel):
+    """Two 16 kHz recordings (quiet, then talking) as little-endian int16 PCM, base64-encoded."""
+    silence: str
+    speech: str
+    sr: int = 16000
+
+
+def _pcm16_from_b64(s: str, sr: int = 16000) -> np.ndarray:
+    import base64
+    try:
+        raw = base64.b64decode(s)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, "Could not read the calibration recording.") from e
+    if len(raw) < 2:
+        raise HTTPException(400, "The calibration recording was empty.")
+    return mic_sens.decode_int16(raw, sr)
+
+
+@app.post("/api/mic-calibrate")
+def mic_calibrate(req: MicCalibrateReq):
+    """Listen to ~3 s of silence and ~3 s of talking, then save a matching input gain and detection threshold."""
+    if req.sr <= 0 or req.sr > 96000:
+        raise HTTPException(400, "Invalid sample rate.")
+    result = mic_sens.calibrate(_pcm16_from_b64(req.silence, req.sr), _pcm16_from_b64(req.speech, req.sr))
+    if result.get("ok"):
+        try:
+            ENGINES.settings.update({"input_gain_db": result["input_gain_db"], "vad_threshold": result["vad_threshold"]})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        _apply_mic_settings()
+        result = {**result, **ENGINES.settings.public()}
+    return result
 
 
 @app.get("/api/voice-settings")
@@ -1922,12 +1989,13 @@ def voice_settings_get():
 
 @app.post("/api/voice-settings")
 def voice_settings_post(req: VoiceSettingsReq):
-    """Pitch mode / manual semitones and the live + test-clip quality presets. Takes effect on the next phrase."""
+    """Pitch, quality, streaming and mic-sensitivity settings. Gain and the voice-detection threshold take effect on the next live packet, without restarting Live."""
     try:
         ENGINES.settings.update(req.model_dump(exclude_none=True))
     except ValueError as e:
         raise HTTPException(400, str(e))
     _apply_vmic_settings()
+    _apply_mic_settings()
     try:
         ENGINES.apply_device()  # a new device restarts the warm worker on the next phrase
     except Exception:  # noqa: BLE001

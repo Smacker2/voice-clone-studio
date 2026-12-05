@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="favicon.png" sizes="64x64">
 <link rel="icon" type="image/x-icon" href="favicon.ico">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1.4.6">
+<link rel="stylesheet" href="style.css?v=1.4.7">
 <script>try{var t=localStorage.getItem("pvTheme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 </head>
 <body>
@@ -68,6 +68,38 @@
         <p class="small" id="hkStatus"></p>
         <label class="ex-opt"><input type="checkbox" id="hkEnabled" checked> Global hotkey (works while the app is minimized or in the background)</label>
         <label class="ex-opt"><input type="checkbox" id="hkBeep" checked> Short beep when the effect switches</label>
+        <h3 style="margin-top:18px">Mic sensitivity</h3>
+        <p class="muted small">If the app is missing you, raise the input gain or lower the detection line. Changes apply immediately, including while Live is running. The same controls are on the Live panel and next to <b>Try a test clip</b>.</p>
+        <div class="mic-sens" data-mic-sens="settings" style="background:transparent;border:0;padding:0;margin:0">
+          <div class="mic-meter-row">
+            <span class="muted">Input</span>
+            <div class="levelbar">
+              <div class="levelbar-track"><div class="micLevel"></div></div>
+              <i class="levelbar-thresh micThresh" title="Voice detection threshold. Lower is more sensitive."></i>
+            </div>
+          </div>
+          <div class="vc-row">
+            <b>Input gain</b>
+            <input type="range" class="inputGain" min="0" max="24" step="1" value="0" aria-label="Input gain in decibels">
+            <b class="inputGainVal">0 dB</b>
+          </div>
+          <p class="muted small">Boosts your microphone before the app listens for speech and before conversion (0 to +24 dB). A soft limiter stops it clipping.</p>
+          <div class="vc-row">
+            <b>Voice detection</b>
+            <input type="range" class="vadThresh" min="1.2" max="48" step="0.2" value="4.8" aria-label="Voice detection threshold. Lower is more sensitive.">
+            <b class="vadThreshVal">More sensitive</b>
+          </div>
+          <p class="muted small">Lower = more sensitive (picks up a quieter voice; may also pick up more room noise).</p>
+          <div class="vc-row">
+            <button type="button" class="btn small calibBtn">Auto-calibrate</button>
+            <span class="muted small calibStatus"></span>
+          </div>
+          <p class="muted small">Stay quiet for about 3 seconds, then talk for about 3 seconds. The app sets the gain and the threshold from your noise floor and speaking level.</p>
+        </div>
+        <h4>Microphone processing (this app)</h4>
+        <label class="ex-opt"><input type="checkbox" id="echoCancel" checked> Echo cancellation <span class="muted small">Helps if the converted voice plays on loudspeakers and feeds back into the mic.</span></label>
+        <label class="ex-opt"><input type="checkbox" id="noiseSuppr" checked> Browser noise suppression <span class="muted small" title="The browser’s noise suppression can duck or thin a quiet voice. Turn it off if the app is missing you or your voice sounds thin or chopped.">The browser’s noise suppression can duck or thin a quiet voice. Turn it off if the app is missing you.</span></label>
+        <label class="ex-opt"><input type="checkbox" id="autoGain" checked> Automatic gain control <span class="muted small">Raises a quiet microphone automatically. Helpful if you are hard to pick up; turn it off after you set Input gain by hand or with Auto-calibrate, if you prefer a fixed level.</span></label>
         <h3 style="margin-top:18px">Discord microphone</h3>
         <label class="ex-opt"><input type="checkbox" id="dmEnabled" checked> Let Discord hear the live voice automatically (while Live runs, the virtual mic is made the Windows default microphone; your own microphone is put back when Live stops or the app closes)</label>
         <p class="muted small" id="dmNote">Discord follows the Windows default when its Input Device is set to “Default”, which is Discord’s own default. If your Discord is pinned to a specific microphone, choose “Default” once in Discord → Settings → Voice &amp; Video. Discord’s files are never changed.</p>
@@ -414,7 +446,10 @@
       </div>
       <div class="meter-row">
         <span class="muted">Mic level</span>
-        <div class="levelbar"><div id="liveLevel"></div></div>
+        <div class="levelbar" id="liveMeter">
+          <div class="levelbar-track"><div id="liveLevel"></div></div>
+          <i class="levelbar-thresh" id="liveThresh" title="Voice detection threshold. Lower is more sensitive."></i>
+        </div>
         <span class="pill neutral" id="liveState"><i class="dot"></i><span id="liveStateText">Stopped</span></span>
       </div>
       <div class="stats" id="streamStats" hidden>
@@ -432,6 +467,35 @@
       <p class="muted small" id="liveDiscordNote" hidden></p>
       <div class="note error" id="liveError" hidden></div>
       <ul class="phrases" id="phraseLog"></ul>
+      <div class="mic-sens" data-mic-sens="live">
+        <h3>Mic sensitivity</h3>
+        <p class="muted small">If the app is missing you, raise the input gain or lower the detection line. The line on the meter is the voice-detection threshold: your voice should rise above it. Changes apply immediately, including while Live is running.</p>
+        <div class="mic-meter-row">
+          <span class="muted">Input</span>
+          <div class="levelbar">
+            <div class="levelbar-track"><div class="micLevel"></div></div>
+            <i class="levelbar-thresh micThresh" title="Voice detection threshold. Lower is more sensitive."></i>
+          </div>
+        </div>
+        <div class="vc-row">
+          <b>Input gain</b>
+          <input type="range" class="inputGain" min="0" max="24" step="1" value="0" aria-label="Input gain in decibels">
+          <b class="inputGainVal">0 dB</b>
+        </div>
+        <p class="muted small">Boosts your microphone before the app listens for speech and before conversion (0 to +24 dB). A soft limiter stops it clipping.</p>
+        <div class="vc-row">
+          <b>Voice detection</b>
+          <input type="range" class="vadThresh" min="1.2" max="48" step="0.2" value="4.8" aria-label="Voice detection threshold. Lower is more sensitive.">
+          <b class="vadThreshVal">More sensitive</b>
+        </div>
+        <p class="muted small">Lower = more sensitive (picks up a quieter voice; may also pick up more room noise).</p>
+        <div class="vc-row">
+          <button type="button" class="btn small calibBtn">Auto-calibrate</button>
+          <span class="muted small calibStatus"></span>
+        </div>
+        <p class="muted small">Stay quiet for about 3 seconds, then talk for about 3 seconds. The app sets the gain and the threshold from your noise floor and speaking level.</p>
+        <p class="muted small">Browser mic processing (echo cancellation, noise suppression, automatic gain) is in <a href="#" data-open-settings="live">Settings → Live &amp; hotkey</a>.</p>
+      </div>
       <div class="voice-controls" id="voiceControls">
         <div class="vc-row">
           <b>Mode</b>
@@ -515,6 +579,32 @@
       <div class="test-clip" id="testClip">
         <h3>Try a test clip</h3>
         <p class="muted">Record a short sample of what you would say, then play it back in the selected voice to hear how it sounds. Change the active voice and play again to compare.</p>
+        <div class="mic-sens" data-mic-sens="test">
+          <h3>Mic sensitivity</h3>
+          <p class="muted small">These same settings are used for test recordings, Live (streaming and phrase) and conversion. The line is the voice-detection threshold (Live uses it to decide when you are talking).</p>
+          <div class="mic-meter-row">
+            <span class="muted">Input</span>
+            <div class="levelbar">
+              <div class="levelbar-track"><div class="micLevel"></div></div>
+              <i class="levelbar-thresh micThresh" title="Voice detection threshold. Lower is more sensitive."></i>
+            </div>
+          </div>
+          <div class="vc-row">
+            <b>Input gain</b>
+            <input type="range" class="inputGain" min="0" max="24" step="1" value="0" aria-label="Input gain in decibels">
+            <b class="inputGainVal">0 dB</b>
+          </div>
+          <div class="vc-row">
+            <b>Voice detection</b>
+            <input type="range" class="vadThresh" min="1.2" max="48" step="0.2" value="4.8" aria-label="Voice detection threshold. Lower is more sensitive.">
+            <b class="vadThreshVal">More sensitive</b>
+          </div>
+          <div class="vc-row">
+            <button type="button" class="btn small calibBtn">Auto-calibrate</button>
+            <span class="muted small calibStatus"></span>
+          </div>
+          <p class="muted small">Stay quiet for about 3 seconds, then talk for about 3 seconds. Browser mic processing is in <a href="#" data-open-settings="live">Settings → Live &amp; hotkey</a>.</p>
+        </div>
         <canvas id="testMeter" width="600" height="64" aria-hidden="true"></canvas>
         <div class="rec-row">
           <button type="button" class="btn rec" id="testRecBtn"><span class="rec-dot"></span><span id="testRecLabel">Record test</span></button>
@@ -742,7 +832,7 @@
     <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0, downloaded on first use). Only clone voices you have permission to use.</p>
   </footer>
 </main>
-<script src="micpick.js?v=1.4.6"></script>
-<script src="app.js?v=1.4.6"></script>
+<script src="micpick.js?v=1.4.7"></script>
+<script src="app.js?v=1.4.7"></script>
 </body>
 </html>

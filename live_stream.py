@@ -164,38 +164,54 @@ class SolaJoiner:
 
 class EnergyGate:
     """Speech gate (same energy rule as the phrase segmenter): converting silence wastes GPU time and makes
-    Seed-VC hiss, so silent blocks are skipped. A hangover keeps word endings."""
+    Seed-VC hiss, so silent blocks are skipped. A hangover keeps word endings; StreamConverter adds a short
+    look-ahead (pre-roll) so a quiet consonant at the start of a word is not dropped."""
 
     FRAME = 480  # 30 ms
 
-    def __init__(self, hangover_s: float = 0.4):
+    def __init__(self, hangover_s: float = 0.30, preroll_s: float = 0.20, threshold: float = 0.008):
+        import mic_sens
         self.noise = 0.004
-        self.hangover_s = hangover_s
+        self.hangover_s = float(hangover_s)
+        self.preroll_s = float(preroll_s)
+        self.threshold_rms = mic_sens.clamp_threshold(threshold)
         self.open_until = -1.0
         self.level = 0.0
 
+    def set_threshold(self, rms: float) -> None:
+        import mic_sens
+        self.threshold_rms = mic_sens.clamp_threshold(rms)
+
     def threshold(self) -> float:
-        return max(0.012, self.noise * 3.5)
+        return float(self.threshold_rms)
+
+    def force_open(self, t_audio: float) -> None:
+        """Treat this moment as voiced (used when pre-roll look-ahead catches the start of a word)."""
+        self.open_until = max(self.open_until, float(t_audio) + self.hangover_s)
 
     def voiced(self, x: np.ndarray, t_audio: float) -> bool:
         """x: one block of 16 kHz audio; t_audio: stream time (s) at the end of the block."""
+        import mic_sens
         n = len(x) // self.FRAME
         hit = False
         level = 0.0
+        thr = self.threshold()
         for i in range(max(1, n)):
             fr = x[i * self.FRAME:(i + 1) * self.FRAME] if n else x
             if len(fr) == 0:
                 continue
             rms = float(np.sqrt(np.mean(fr * fr)))
             level = max(level, rms)
-            if rms > self.threshold():
+            if rms > thr:
                 hit = True
-            elif t_audio > self.open_until:
+            elif t_audio > self.open_until + 1e-6:
                 self.noise = 0.98 * self.noise + 0.02 * rms
-        self.level = min(1.0, level * 6)
+        self.level = mic_sens.display_level(level)
         if hit:
             self.open_until = t_audio + self.hangover_s
-        return hit or t_audio <= self.open_until
+        # 1e-6: a hangover that lands exactly on a block boundary (e.g. 300 ms hang, 300 ms blocks)
+        # must still count as open; float division would otherwise drop the ending.
+        return hit or t_audio <= self.open_until + 1e-6
 
 
 class StreamConverter:
@@ -227,6 +243,7 @@ class StreamConverter:
         self.blocks = 0
         self.dropped_blocks = 0
         self.closed = False
+        self._held: dict | None = None   # last uncommitted silent block (pre-roll look-ahead)
 
     # ---------------------------------------------------------------- input side (receive loop)
     def push(self, x: np.ndarray, t_arrival: float | None = None) -> None:
@@ -245,12 +262,23 @@ class StreamConverter:
         with self._lock:
             return self._pending_n // self.geom.block_16k
 
+    def _preroll_n(self) -> int:
+        return max(1, int(round(float(getattr(self.gate, "preroll_s", 0.0)) * IN_SR)))
+
+    def _can_step(self) -> bool:
+        """A full block is waiting, or a held silent block has enough look-ahead (or the stream is closing)."""
+        if self._held is not None:
+            return self._pending_n >= self._preroll_n() or self._pending_n >= self.geom.block_16k or self.closed
+        return self._pending_n >= self.geom.block_16k
+
     def wait_block(self, timeout: float) -> bool:
         with self._cv:
-            if self._pending_n >= self.geom.block_16k or self.closed:
-                return not self.closed
+            if self._can_step():
+                return True
+            if self.closed:
+                return False
             self._cv.wait(timeout)
-            return self._pending_n >= self.geom.block_16k and not self.closed
+            return self._can_step()
 
     def close(self) -> None:
         with self._cv:
@@ -305,12 +333,72 @@ class StreamConverter:
         with self._lock:
             self._pending, self._pending_n = [], 0
             self._taken = self._in_total
+            self._held = None
 
     # ---------------------------------------------------------------- one block (converter thread)
+    def _peek(self, n: int) -> np.ndarray:
+        """Copy up to n pending samples without consuming them. Caller must hold the lock."""
+        n = min(max(0, int(n)), self._pending_n)
+        out = np.empty(n, np.float32)
+        o = 0
+        for a in self._pending:
+            k = min(n - o, len(a))
+            out[o:o + k] = a[:k]
+            o += k
+            if o >= n:
+                break
+        return out
+
+    def _emit(self, window: np.ndarray, blk: np.ndarray, voiced: bool, dropped: int,
+              t_complete: float | None, t_audio: float, now: float | None) -> dict:
+        g = self.geom
+        self.dropped_blocks += dropped
+        self.blocks += 1
+        t0 = time.time() if now is None else now
+        info: dict = {}
+        infer_s = 0.0
+        if voiced:
+            t1 = time.time()
+            chunk, info = self.infer(window, g, self.semitones)
+            infer_s = float((info or {}).get("infer_s") or (time.time() - t1))
+        else:
+            chunk = np.zeros(g.return_length * g.zc, np.float32)
+        out = self.limiter.process(self.joiner.join(chunk), g.sr)
+        return {"audio": out, "input": blk, "voiced": voiced, "infer_s": infer_s, "dropped": dropped, "info": info or {},
+                "t_complete": t_complete, "t_start": t0, "level": self.gate.level, "block_s": g.block_s, "t_audio": t_audio}
+
     def step(self, now: float | None = None) -> dict | None:
         """Convert the next block. Returns None if a full block is not there yet, else
-        {"audio": float32 (block_frame samples at geom.sr), "voiced", "infer_s", "dropped", "wait_s", "info"}."""
+        {"audio": float32 (block_frame samples at geom.sr), "voiced", "infer_s", "dropped", "wait_s", "info"}.
+
+        While the gate is closed, the most recent silent block is held for `gate.preroll_s` so a quiet
+        consonant at the start of the next word can still be converted. Already-open (voiced / hangover)
+        blocks are emitted immediately, so this does not add delay while you are talking.
+        """
+        import mic_sens
         g = self.geom
+        held_job = None
+        with self._lock:
+            # A held silent block: wait for look-ahead (or close) before committing it as silence.
+            if self._held is not None:
+                peek = self._peek(self._preroll_n())
+                have_peek = len(peek) >= self._preroll_n() or self.closed
+                if not have_peek and self._pending_n < g.block_16k:
+                    return None
+                held = self._held
+                ahead_voiced = mic_sens.any_voiced(peek, self.gate.threshold()) if len(peek) else False
+                self._held = None
+                held_job = (held, ahead_voiced)
+
+            elif self._pending_n < g.block_16k:
+                return None
+        if held_job is not None:
+            held, ahead_voiced = held_job
+            if ahead_voiced:
+                self.gate.force_open(held["t_audio"])
+            # convert the held block when look-ahead is speech so the word start is not silence
+            return self._emit(held["window"], held["blk"], bool(ahead_voiced), held["dropped"],
+                              held["t_complete"], held["t_audio"], now)
         with self._lock:
             if self._pending_n < g.block_16k:
                 return None
@@ -324,21 +412,19 @@ class StreamConverter:
             t_complete = self._arrival_of(self._taken)
             window = self.hist[-g.window_16k:].copy()
             t_audio = self._taken / IN_SR
-        self.dropped_blocks += dropped
-        self.blocks += 1
-        t0 = time.time() if now is None else now
+
         voiced = self.gate.voiced(blk, t_audio)
-        info: dict = {}
-        infer_s = 0.0
-        if voiced:
-            t1 = time.time()
-            chunk, info = self.infer(window, g, self.semitones)
-            infer_s = float((info or {}).get("infer_s") or (time.time() - t1))
-        else:
-            chunk = np.zeros(g.return_length * g.zc, np.float32)
-        out = self.limiter.process(self.joiner.join(chunk), g.sr)
-        return {"audio": out, "input": blk, "voiced": voiced, "infer_s": infer_s, "dropped": dropped, "info": info or {},
-                "t_complete": t_complete, "t_start": t0, "level": self.gate.level, "block_s": g.block_s}
+        if not voiced and self.gate.preroll_s > 0 and not self.closed:
+            # Hold this silent block until look-ahead arrives (next step commits or converts it).
+            self._held = {"blk": blk, "window": window, "t_complete": t_complete, "t_audio": t_audio,
+                          "dropped": dropped}
+            # If look-ahead is already in the buffer, commit immediately so a full push+drain still finishes.
+            with self._lock:
+                already = self._pending_n >= self._preroll_n() or self._pending_n >= g.block_16k
+            if already:
+                return self.step(now)
+            return None
+        return self._emit(window, blk, voiced, dropped, t_complete, t_audio, now)
 
 
 class RtfMonitor:

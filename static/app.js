@@ -206,9 +206,17 @@
     if (!m) throw new Error("Only virtual microphones were found. Connect your real microphone.");
     return m;
   }
+  function micConstraints() {
+    return {
+      echoCancellation: vset.echo_cancellation !== false,
+      noiseSuppression: vset.noise_suppression !== false,
+      autoGainControl: vset.auto_gain_control !== false
+    };
+  }
   async function openMic(audio) {
     const m = await pickRealMic();
-    return navigator.mediaDevices.getUserMedia({ audio: m ? { ...audio, deviceId: { exact: m.deviceId } } : audio });
+    const c = { ...micConstraints(), ...(audio || {}) };
+    return navigator.mediaDevices.getUserMedia({ audio: m ? { ...c, deviceId: { exact: m.deviceId } } : c });
   }
   // Audio settings: which microphone the app listens to
   async function loadMicList() {
@@ -237,7 +245,7 @@
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       return sampleError("Recording is not supported in this browser. Use Chrome, Edge, Firefox or Safari, or upload a file.");
     }
-    try { stream = await openMic({ echoCancellation: false, noiseSuppression: true }); }
+    try { stream = await openMic(); }
     catch (e) { return sampleError("Microphone access was blocked or no microphone was found. Allow mic access for this page, or upload a file."); }
     clearSample(); $("sampleError").hidden = true;
     actx = new (window.AudioContext || window.webkitAudioContext)();
@@ -684,7 +692,7 @@
   async function startLive() {
     liveErr(""); if (!sample) return liveErr("Add or select a voice first.");
     if (!navigator.mediaDevices || !window.AudioWorklet) return liveErr("This browser does not support live audio. Use a recent Chrome, Edge or Firefox on http://127.0.0.1 or https.");
-    try { liveStream = await openMic({ echoCancellation: true, noiseSuppression: true, autoGainControl: false }); }
+    try { liveStream = await openMic(); }
     catch (e) { return liveErr("Microphone access was blocked or no microphone was found. Allow mic access (works on localhost / https only)."); }
     running = true; $("liveBtnLabel").textContent = "■ Stop live"; $("liveBtn").classList.remove("primary");
     liveState("loading", "Connecting…"); lat = []; phrases = 0; $("phraseLog").innerHTML = "";
@@ -711,7 +719,7 @@
       else if (m.type === "suggest_mode") showModeSuggest(m);
       else if (m.type === "mode") { packetMs = m.packet_ms || 100; setLiveMode(m.mode, null); streamNote(m.message); }
       else if (m.type === "suggest") showSuggest(m);
-      else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.bypass) liveState("ready", "Live · effect OFF (clean mic)"); else if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
+      else if (m.type === "level") { setInputMeters(m.level, m.threshold); if (m.bypass) liveState("ready", "Live · effect OFF (clean mic)"); else if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
       else if (m.type === "fx") { try { renderFx(m); } catch (e) {} }
       else if (m.type === "bypassed") { /* converted while the effect was switched off: dropped */ }
       else if (m.type === "phrase") {
@@ -783,7 +791,7 @@
     try { node && node.disconnect(); } catch (e) {} node = null;
     liveStream && liveStream.getTracks().forEach(t => t.stop()); liveStream = null;
     liveCtx && liveCtx.close().catch(() => {}); liveCtx = null; playCtx && playCtx.close().catch(() => {}); playCtx = null;
-    $("liveLevel").style.width = "0"; liveState("neutral", "Stopped"); updateLiveBtn();
+    setInputMeters(0); liveState("neutral", "Stopped"); updateLiveBtn();
   }
   $("liveBtn").onclick = () => running ? stopLive() : startLive();
 
@@ -827,7 +835,7 @@
       return testErr("Recording is not supported in this window. Use Chrome, Edge, Firefox or Safari, or the desktop app.");
     }
     try {
-      testStream = await openMic({ echoCancellation: false, noiseSuppression: true });
+      testStream = await openMic();
     } catch (e) {
       return testErr("Microphone access was blocked or no microphone was found. Allow mic access for this app, then try again.");
     }
@@ -929,7 +937,7 @@
   let engineTimer = 0, engineNoticeText = "", engineLogOpen = false;
   // ---- voice controls: live quality, latency readout, pitch matching ----
   const fmtSt = (x) => (x > 0 ? "+" : "") + Number(x).toFixed(1) + " st";
-  let vset = { pitch_mode: "auto", pitch_manual: 0, live_quality: "balanced", test_quality: "max" };
+  let vset = { pitch_mode: "auto", pitch_manual: 0, live_quality: "balanced", test_quality: "max", input_gain_db: 0, vad_threshold: 0.008, noise_suppression: true, auto_gain_control: true, echo_cancellation: true, level_scale: 6 };
   let suggestQ = null;
   function paintSettings() {
     document.querySelectorAll("#qualitySeg button").forEach(b => b.classList.toggle("on", b.dataset.q === vset.live_quality));
@@ -940,6 +948,10 @@
     if ($("micBoost") && vset.mic_boost_db != null && document.activeElement !== $("micBoost")) { $("micBoost").value = vset.mic_boost_db; $("micBoostVal").textContent = (vset.mic_boost_db > 0 ? "+" : "") + vset.mic_boost_db + " dB"; }
     if ($("vmNormalize") && document.activeElement !== $("vmNormalize")) $("vmNormalize").checked = vset.vmic_normalize !== false;
     if ($("comfortNoise") && document.activeElement !== $("comfortNoise")) $("comfortNoise").checked = !!vset.comfort_noise;
+    paintMicSens();
+    if ($("echoCancel") && document.activeElement !== $("echoCancel")) $("echoCancel").checked = vset.echo_cancellation !== false;
+    if ($("noiseSuppr") && document.activeElement !== $("noiseSuppr")) $("noiseSuppr").checked = vset.noise_suppression !== false;
+    if ($("autoGain") && document.activeElement !== $("autoGain")) $("autoGain").checked = vset.auto_gain_control !== false;
     document.querySelectorAll("#pitchSeg button").forEach(b => b.classList.toggle("on", b.dataset.m === vset.pitch_mode));
     $("pitchManualRow").hidden = vset.pitch_mode !== "manual";
     $("pitchSlider").value = vset.pitch_manual; $("pitchSliderVal").textContent = fmtSt(vset.pitch_manual);
@@ -961,6 +973,168 @@
     $("micBoost").oninput = () => { const v = parseFloat($("micBoost").value); $("micBoostVal").textContent = (v > 0 ? "+" : "") + v + " dB"; clearTimeout(boostT); boostT = setTimeout(() => saveSettings({ mic_boost_db: v }), 250); };
     $("vmNormalize").onchange = () => saveSettings({ vmic_normalize: $("vmNormalize").checked });
     $("comfortNoise").onchange = () => saveSettings({ comfort_noise: $("comfortNoise").checked });
+  }
+
+  // ---- 1.4.7 mic sensitivity (input gain, voice-detection threshold, auto-calibrate, capture toggles)
+  function levelScale() { return Number(vset.level_scale) || 6; }
+  function threshToSlider(rms) { return (Number(rms) || 0) * levelScale() * 100; }
+  function sliderToThresh(v) { return (parseFloat(v) / 100) / levelScale(); }
+  function fmtGain(db) { const n = Number(db) || 0; return (n > 0 ? "+" : "") + n + " dB"; }
+  function fmtThresh(rms) {
+    const pct = threshToSlider(rms);
+    if (pct <= 2.5) return "Very sensitive";
+    if (pct <= 7) return "More sensitive";
+    if (pct <= 16) return "Medium";
+    return "Less sensitive";
+  }
+  function setThreshMarks(level01) {
+    const pct = Math.max(0, Math.min(100, (Number(level01) || 0) * 100));
+    document.querySelectorAll("#liveThresh, .micThresh").forEach(el => { el.style.left = pct + "%"; });
+  }
+  function setInputMeters(level, thresh) {
+    const pct = Math.round(Math.max(0, Math.min(1, Number(level) || 0)) * 100) + "%";
+    document.querySelectorAll("#liveLevel, .micLevel").forEach(el => { el.style.width = pct; });
+    if (thresh != null) setThreshMarks(thresh);
+  }
+  function paintMicSens() {
+    const gain = vset.input_gain_db != null ? vset.input_gain_db : 0;
+    const thr = vset.vad_threshold != null ? vset.vad_threshold : 0.008;
+    const tLevel = vset.threshold_level != null ? vset.threshold_level : (thr * levelScale());
+    document.querySelectorAll(".inputGain").forEach(el => { if (document.activeElement !== el) el.value = gain; });
+    document.querySelectorAll(".inputGainVal").forEach(el => { el.textContent = fmtGain(gain); });
+    document.querySelectorAll(".vadThresh").forEach(el => { if (document.activeElement !== el) el.value = String(Math.round(threshToSlider(thr) * 10) / 10); });
+    document.querySelectorAll(".vadThreshVal").forEach(el => { el.textContent = fmtThresh(thr); });
+    setThreshMarks(tLevel);
+  }
+  let gainT = null, threshT = null, calibBusy = false, calibAbort = false;
+  document.querySelectorAll(".inputGain").forEach(el => {
+    el.oninput = () => {
+      const v = parseFloat(el.value);
+      document.querySelectorAll(".inputGain").forEach(o => { if (o !== el) o.value = el.value; });
+      document.querySelectorAll(".inputGainVal").forEach(o => { o.textContent = fmtGain(v); });
+      clearTimeout(gainT); gainT = setTimeout(() => saveSettings({ input_gain_db: v }), 250);
+    };
+  });
+  document.querySelectorAll(".vadThresh").forEach(el => {
+    el.oninput = () => {
+      const rms = sliderToThresh(el.value);
+      document.querySelectorAll(".vadThresh").forEach(o => { if (o !== el) o.value = el.value; });
+      document.querySelectorAll(".vadThreshVal").forEach(o => { o.textContent = fmtThresh(rms); });
+      setThreshMarks(parseFloat(el.value) / 100);
+      clearTimeout(threshT); threshT = setTimeout(() => saveSettings({ vad_threshold: rms }), 250);
+    };
+  });
+  async function captureChanged(patch) {
+    await saveSettings(patch);
+    if (running) await restartLiveMic();
+  }
+  if ($("echoCancel")) $("echoCancel").onchange = () => captureChanged({ echo_cancellation: $("echoCancel").checked });
+  if ($("noiseSuppr")) $("noiseSuppr").onchange = () => captureChanged({ noise_suppression: $("noiseSuppr").checked });
+  if ($("autoGain")) $("autoGain").onchange = () => captureChanged({ auto_gain_control: $("autoGain").checked });
+
+  function resampleFloat16k(f32, inRate) {
+    if (!f32 || !f32.length) return new Float32Array(0);
+    if (inRate === 16000) return f32;
+    const ratio = inRate / 16000, n = Math.floor(f32.length / ratio), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = i * ratio, i0 = Math.floor(p), i1 = Math.min(i0 + 1, f32.length - 1), fr = p - i0;
+      out[i] = f32[i0] * (1 - fr) + f32[i1] * fr;
+    }
+    return out;
+  }
+  function f32ToB64I16(f32) {
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) i16[i] = Math.max(-1, Math.min(1, f32[i])) * 32767;
+    const bytes = new Uint8Array(i16.buffer);
+    let s = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    return btoa(s);
+  }
+  function setCalibStatus(msg) { document.querySelectorAll(".calibStatus").forEach(el => { el.textContent = msg || ""; }); }
+  function setCalibBusy(on) { document.querySelectorAll(".calibBtn").forEach(b => { b.disabled = !!on; }); }
+
+  async function collectRawMic(seconds, onTick) {
+    const stream = await openMic({ echoCancellation: false, noiseSuppression: false, autoGainControl: false });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.audioWorklet.addModule("worklet.js");
+    const node = new AudioWorkletNode(ctx, "mic-tap");
+    const src = ctx.createMediaStreamSource(stream);
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+    const chunks = []; let n = 0;
+    const sr = ctx.sampleRate || 48000;
+    const need = Math.ceil(sr * seconds);
+    const t0 = Date.now();
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setInterval(() => {
+          if (calibAbort) { clearInterval(timer); reject(new Error("cancelled")); return; }
+          if (onTick) onTick((Date.now() - t0) / 1000, seconds);
+        }, 100);
+        node.port.onmessage = (e) => {
+          chunks.push(e.data); n += e.data.length;
+          const last = e.data;
+          let sum = 0; for (let i = 0; i < last.length; i++) sum += last[i] * last[i];
+          setInputMeters(Math.min(1, Math.sqrt(sum / Math.max(1, last.length)) * levelScale()));
+          if (n >= need) { clearInterval(timer); resolve(); }
+        };
+        setTimeout(() => { clearInterval(timer); if (n < ctx.sampleRate * 0.5) reject(new Error("No microphone audio was received.")); else resolve(); }, (seconds + 1.5) * 1000);
+      });
+    } finally {
+      try { stream.getTracks().forEach(tr => tr.stop()); } catch (e) {}
+      try { node.disconnect(); } catch (e) {}
+      try { await ctx.close(); } catch (e) {}
+    }
+    const all = new Float32Array(n); let o = 0; for (const b of chunks) { all.set(b, o); o += b.length; }
+    return resampleFloat16k(all, sr).slice(0, 16000 * seconds);
+  }
+
+  async function runCalibrate() {
+    if (calibBusy) return;
+    if (!navigator.mediaDevices || !window.AudioWorklet) {
+      setCalibStatus("Calibration needs a recent Chrome, Edge or Firefox, or the desktop app.");
+      return;
+    }
+    calibBusy = true; calibAbort = false; setCalibBusy(true);
+    try {
+      setCalibStatus("Stay quiet for 3 seconds…");
+      const silence = await collectRawMic(3, (s, tot) => setCalibStatus("Stay quiet… " + Math.max(0, Math.ceil(tot - s)) + " s"));
+      setCalibStatus("Now talk naturally for 3 seconds…");
+      const speech = await collectRawMic(3, (s, tot) => setCalibStatus("Keep talking… " + Math.max(0, Math.ceil(tot - s)) + " s"));
+      setCalibStatus("Working out your levels…");
+      const j = await api("/api/mic-calibrate", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ silence: f32ToB64I16(silence), speech: f32ToB64I16(speech), sr: 16000 })
+      });
+      if (j && j.ok) {
+        Object.assign(vset, j);
+        paintSettings();
+        setCalibStatus(j.message || "Calibration saved.");
+      } else {
+        setCalibStatus((j && j.message) || "Calibration could not measure your voice. Try again in a quieter room.");
+      }
+    } catch (e) {
+      setCalibStatus(e && e.message === "cancelled" ? "" : ((e && e.message) || "Calibration failed."));
+    } finally {
+      calibBusy = false; setCalibBusy(false); if (!running) setInputMeters(0);
+    }
+  }
+  document.querySelectorAll(".calibBtn").forEach(b => { b.onclick = runCalibrate; });
+
+  async function restartLiveMic() {
+    if (!running) return;
+    try {
+      const s = await openMic();
+      if (liveStream) liveStream.getTracks().forEach(tr => tr.stop());
+      liveStream = s;
+      try { node && node.disconnect(); } catch (e) {}
+      node = null;
+      if (liveCtx) { try { await liveCtx.close(); } catch (e) {} liveCtx = null; }
+      await startMic();
+    } catch (e) {
+      liveErr("Could not re-open the microphone with the new settings. " + (e && e.message ? e.message : "Allow microphone access and try again."));
+    }
   }
   let sliderT = null;
   $("pitchSlider").oninput = () => { const v = parseFloat($("pitchSlider").value); $("pitchSliderVal").textContent = fmtSt(v); clearTimeout(sliderT); sliderT = setTimeout(() => saveSettings({ pitch_manual: v }), 250); };
