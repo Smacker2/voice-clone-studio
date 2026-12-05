@@ -33,6 +33,8 @@ import refprep
 import exporter
 import memory_manager as mm
 import preload as preload_mod
+import loadguard
+import driveinfo
 import model_host
 import seedvc_engine
 import live_stream
@@ -106,9 +108,13 @@ def ffmpeg_ok() -> bool:
 
 router = audio_out.Router(config_path=str(DATA / "audio_config.json"))
 discord_plugin.set_router(router)
-ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT))
+# 1.4.8: every heavy model load (XTTS, FreeVC, Seed-VC, training) goes through this one gate: one load at a time,
+# free RAM / VRAM checked first (idle engines are unloaded to make room, otherwise the load is refused), and the model
+# process runs at below-normal priority while it loads. It prevents the "PC locks up while two models load" case.
+GATE = loadguard.LoadGate()
+ENGINES = seedvc_engine.EngineManager(seedvc_engine.Paths(DATA, BASE if FROZEN else APP_ROOT), gate=GATE)
 LIB = library_mod.Library(DATA)      # 1.4.2: every long source and training clip is filed here, linked to its voice
-TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES, library=LIB)
+TRAINER = trainer.TrainingManager(DATA, ENGINES, VOICES, library=LIB, gate=GATE)
 atexit.register(lambda: ENGINES.worker.stop())
 if FROZEN:  # the packaged .exe has no Python to build the Seed-VC environment with
     ENGINES.installer.state.update(status="unsupported", error="Seed-VC needs the folder version of the app (run.bat).",
@@ -122,8 +128,8 @@ MEMSET = mm.MemorySettings(DATA / "memory-settings.json")
 ACTIVITY = mm.Activity()
 QUEUE = train_queue.TrainingQueue(DATA, TRAINER, live_active=lambda: ACTIVITY.live_active())
 atexit.register(QUEUE.stop)
-XTTS = model_host.ModelProc("xtts", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
-VC = model_host.ModelProc("vc", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN)
+XTTS = model_host.ModelProc("xtts", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN, gate=GATE)
+VC = model_host.ModelProc("vc", script=APP_ROOT / "tts_worker.py", log_path=DATA / "tts-worker.log", inproc=FROZEN, gate=GATE)
 atexit.register(XTTS.stop)
 atexit.register(VC.stop)
 # 1.4.3: the live effect switch (ON = converted voice, OFF = clean mic passed through) and its global hotkey
@@ -170,7 +176,7 @@ VC.on_stop = _on_model_freed
 
 
 def _err_text(e: BaseException) -> str:
-    return str(e) if isinstance(e, model_host.ModelError) else f"{type(e).__name__}: {e}"
+    return str(e) if isinstance(e, (model_host.ModelError, loadguard.LoadRefused)) else f"{type(e).__name__}: {e}"
 
 
 def load_model():
@@ -186,6 +192,9 @@ def load_model():
             res = XTTS.request("load")
             state["device"] = res.get("device") or state["device"]
             state.update(status="ready", message="Model ready", error=None)
+        except loadguard.LoadRefused as e:        # not enough free memory: nothing was loaded, nothing is broken
+            state.update(status="idle", message=_LAZY_XTTS_MSG, error=None)
+            raise
         except Exception as e:  # noqa: BLE001
             state.update(status="error", message="Model failed to load", error=_err_text(e))
             raise
@@ -200,6 +209,9 @@ def ensure_vc():
             vc_state.update(status="loading", message="Loading voice-conversion model (first time downloads ~0.9 GB)...", error=None)
             VC.request("load")
             vc_state.update(status="ready", message="Voice changer ready", error=None)
+        except loadguard.LoadRefused:
+            vc_state.update(status="idle", message=_LAZY_VC_MSG, error=None)
+            raise
         except Exception as e:  # noqa: BLE001
             vc_state.update(status="error", message="Voice-conversion model failed to load", error=_err_text(e))
             raise
@@ -388,6 +400,7 @@ def status():
         "max_text_chars": MAX_TEXT_CHARS, "active_voice": get_active(), "frozen": FROZEN,
         "version": updater.read_version(_version_root()), "app_name": "Phantom Voices",
         "engine": _engine_summary(), "preload": _preload_public(),
+        "load": {"loading": GATE.loading(), "waiting": GATE.waiting()},
         "fx": LIVEFX.public(), "hotkey": {"binding": HOTKEY.settings()["binding"], "registered": HOTKEY.state["registered"]},
     }
 
@@ -862,6 +875,8 @@ async def generate(req: GenRequest):
                 "seconds_taken": round(time.time() - t0, 1), "voice_id": vid}
     except HTTPException:
         raise
+    except loadguard.LoadRefused as e:
+        raise HTTPException(503, str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Generation failed: {_err_text(e)}")
     finally:
@@ -1240,6 +1255,8 @@ async def live_test_convert(rid: str, req: TestConvertReq):
     t0 = time.time()
     try:
         pcm, sr, info = await run_in_threadpool(convert_audio, audio, target, "test")
+    except loadguard.LoadRefused as e:
+        raise HTTPException(503, str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Conversion failed: {type(e).__name__}: {e}")
     out = d / f"converted-{valid_id(vid)}.wav"
@@ -1526,6 +1543,9 @@ async def ws_live(ws: WebSocket):
             t_conv = time.time()
             try:
                 pcm, sr, info = await run_in_threadpool(convert_audio, audio, voice_ref_path, "live", session_engine, tracker)
+            except loadguard.LoadRefused as e:
+                await ws.send_json({"type": "error", "message": str(e)})
+                continue
             except Exception as e:  # noqa: BLE001
                 await ws.send_json({"type": "error", "message": f"Conversion failed: {type(e).__name__}: {e}"})
                 continue
@@ -1647,6 +1667,8 @@ async def ws_live(ws: WebSocket):
                                             "message": "Loading Seed-VC on your GPU (about 20-60 s the first time)..."})
                         try:
                             await run_in_threadpool(ENGINES.warm)
+                        except loadguard.LoadRefused as e:      # 1.4.8: not enough free memory: say so, do not load anyway
+                            await ws.send_json({"type": "error", "message": str(e)}); continue
                         except Exception as e:  # noqa: BLE001
                             session_engine = "freevc"
                             await ws.send_json({"type": "notice", "message": f"Seed-VC could not start ({e}). Using FreeVC instead."})
@@ -1664,6 +1686,8 @@ async def ws_live(ws: WebSocket):
                         await ws.send_json({"type": "status", "message": vc_state["message"] if vc_state["status"] != "ready" else "Voice changer ready", "state": "loading"})
                         try:
                             await run_in_threadpool(ensure_vc)
+                        except loadguard.LoadRefused as e:
+                            await ws.send_json({"type": "error", "message": str(e)}); continue
                         except Exception as e:  # noqa: BLE001
                             await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
                     if live_mode == "phrase" and (task is None or task.done()):
@@ -1813,6 +1837,9 @@ def _res_proc(name: str, label: str, proc: model_host.ModelProc, live_guard: boo
 RESOURCES = [_res_proc("xtts", "Text-to-speech model (XTTS)", XTTS, False),
              _res_proc("vc", "FreeVC voice changer", VC, True),
              _res_seedvc()]
+DRIVE = driveinfo.DriveInfo(DATA, [APP_ROOT, DATA])      # is the app on a spinning hard disk? (one-time Settings tip)
+for _r in RESOURCES:      # 1.4.8: the load gate unloads these (only when idle) to make room for another load
+    GATE.register(_r.name, _r.loaded, _r.busy_reason, _r.unload)
 REAPER = mm.IdleReaper(MEMSET, RESOURCES, after_free=mm.release_process_memory)
 atexit.register(REAPER.stop)
 
@@ -1834,6 +1861,21 @@ def _preload_work(report) -> dict:
         raise preload_mod.Skip("No NVIDIA graphics card found, so nothing is preloaded (models load when you use them).")
     plan = ENGINES.resolve(start_install=False)        # never starts an install
     loaded: list[str] = []
+    # 1.4.8: a preload never waits and never squeezes the PC: skip when another model is loading or RAM is low
+    other = GATE.loading()
+    if other:
+        raise preload_mod.Skip("Another model is loading right now, so the models are not preloaded (they load when you use them).")
+    ram = GATE.ram_probe()
+    if ram is not None and ram < loadguard.PRELOAD_MIN_FREE_RAM_MB:
+        raise preload_mod.Skip(f"Free memory is low ({ram / 1024:.1f} GB), so the models are not preloaded (they load when you use them).")
+    try:
+        with GATE.nowait():
+            return _preload_load(plan, report, loaded)
+    except loadguard.LoadRefused as e:
+        raise preload_mod.Skip(str(e)) from e
+
+
+def _preload_load(plan: dict, report, loaded: list) -> dict:
     if plan["engine"] == "seedvc":
         g = mm.gpu_usage([os.getpid()])
         if g.get("available") and g.get("total_mb") is not None and g.get("used_mb") is not None \
@@ -1901,6 +1943,7 @@ def _memory_snapshot() -> dict:
     gpu = mm.gpu_usage(pids)
     return {"settings": MEMSET.public(), "app_mb": app["mb"], "total_mb": round(total, 1), "parts": parts, "gpu": gpu,
             "live_sessions": ACTIVITY.live_sessions, "training": bool(TRAINER.busy()),
+            "gate": GATE.public(), "drive": DRIVE.public(),
             "events": [{"resource": e["resource"], "why": e["why"], "ago_s": round(time.time() - e["t"])} for e in REAPER.events[-5:]]}
 
 
@@ -1922,6 +1965,11 @@ def memory_settings(req: MemorySettingsReq):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return _memory_snapshot()
+
+
+@app.post("/api/drive/dismiss")
+def drive_tip_dismiss():
+    return DRIVE.dismiss()
 
 
 @app.post("/api/memory/free")
@@ -3402,6 +3450,8 @@ def serve(open_browser=True, block=True):
     if not ffmpeg_ok():
         print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
     REAPER.start()
+    if not os.environ.get("VCS_SKIP_DRIVECHECK"):
+        DRIVE.start()                             # 1.4.8: HDD or SSD? (Windows only, background, fails quietly)
     if not os.environ.get("VCS_SKIP_PRELOAD"):   # 1.4.8: load the Live models in the background (never blocks startup)
         PRELOAD.start(delay=PRELOAD_DELAY_S)
     QUEUE.start()

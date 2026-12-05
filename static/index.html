@@ -164,6 +164,7 @@
             <select id="memIdleMin" aria-label="Unload the voice models after this much idle time"></select>
             <span class="muted small">Off by default. When set, unused models (and the Seed-VC worker's GPU memory) are freed after this long. Never while Live is running or a voice is training. The next use loads them again.</span>
           </div>
+          <p class="muted small" id="hddTip" hidden>Tip: Phantom Voices is on a spinning hard disk (<span id="hddLetter">D</span>:). Voice models are several GB, so loading them there is slow, and if memory runs short Windows swaps to the same disk, which can freeze the PC. An SSD makes loading much faster and is the best fix. <button type="button" class="btn small" id="hddTipOk">Got it</button></p>
           <p class="muted small" id="memNote"></p>
         </div>
         <p class="muted small">Live quality (Fast / Balanced / Best) and pitch matching stay in the Live panel so you can change them while talking.</p>

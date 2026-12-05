@@ -58,8 +58,9 @@ class ModelProc:
 
     def __init__(self, role: str, script: Path | str | None = None, log_path: Path | str | None = None,
                  python: str | None = None, popen=None, inproc: bool = False, clock=time.time,
-                 start_timeout: float = 600.0, backend=None):
+                 start_timeout: float = 600.0, backend=None, gate=None):
         self.role = role
+        self.gate = gate               # loadguard.LoadGate (1.4.8)
         self.script = str(script) if script else str(Path(__file__).resolve().parent / "tts_worker.py")
         self.log_path = Path(log_path) if log_path else None
         self.python = python
@@ -142,10 +143,18 @@ class ModelProc:
             except ValueError:
                 continue
 
+    def _gate(self):
+        import loadguard
+        return self.gate.load(self.role) if self.gate is not None else loadguard.no_gate()
+
     def _spawn_locked(self) -> None:
         if self.alive():
             return
         self._terminate_locked(wait=False)
+        with self._gate() as ticket:        # 1.4.8: one heavy load at a time, memory checked first
+            self._spawn_gated(ticket)
+
+    def _spawn_gated(self, ticket) -> None:
         self.state, self.error = "starting", None
         logf = None
         if self.log_path:
@@ -175,6 +184,7 @@ class ModelProc:
         self._lines = queue.Queue()
         threading.Thread(target=self._reader, args=(self.proc.stdout, self._lines), daemon=True,
                          name=f"pv-{self.role}-reader").start()
+        ticket.attach(getattr(self.proc, "pid", None))      # below-normal priority while it loads
         try:
             ev = self._read_json(self.start_timeout)
         except ModelError as e:
@@ -258,8 +268,16 @@ class ModelProc:
         if self._backend is None:
             import tts_worker
             self._backend = tts_worker.Backend(self.role)
+        import loadguard
+        needs_load = cmd in ("load", "tts", "vc") and not self._backend.loaded
         try:
-            res = self._backend.handle({"cmd": cmd, **kw})
+            if needs_load:      # 1.4.8: the in-process load goes through the same one-at-a-time, memory-checked gate
+                with self._gate():
+                    res = self._backend.handle({"cmd": cmd, **kw})
+            else:
+                res = self._backend.handle({"cmd": cmd, **kw})
+        except loadguard.LoadRefused:
+            raise
         except Exception as e:  # noqa: BLE001
             raise ModelError(f"{type(e).__name__}: {e}") from e
         if not res.get("ok"):

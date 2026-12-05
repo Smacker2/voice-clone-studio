@@ -335,6 +335,25 @@ usable straight away:
   set, unused models are freed after that long and load again on demand. This replaces the old "Free memory when
   idle" checkbox (which was on, at 5 minutes, by default). A choice saved by an older version is kept.
 
+### Load safety: one heavy load at a time, never into a full PC
+Loading models is the heaviest thing the app does: several GB pass through system RAM and the graphics card. Two loads
+at once, or a load on a PC that is already short of RAM, makes Windows swap to the pagefile (very slow on a spinning
+hard disk) and can freeze the whole PC. 1.4.8 puts every heavy load behind one gate (`loadguard.py`):
+
+* **One at a time.** Text-to-speech (XTTS), FreeVC, Seed-VC and training's model load share one lock. Preload and your
+  own actions queue behind it (the header pill says "Waiting for another model to finish loading…").
+* **Memory check first.** Before a load the app checks free system RAM and free graphics memory against what that model
+  needs plus headroom. If short, it first unloads another engine that is **idle** (never one in use: Live running, a
+  conversion, text-to-speech mid-generation, training). If it is still short, it **refuses with a clear message**
+  (shown in Live / Generate / the test clip) instead of loading anyway.
+* **One big engine at a time on a small card.** On an 8 GB card the text-to-speech model and the voice engines are not
+  kept loaded together: loading one unloads the other if it is idle. Training takes the whole GPU, so it unloads every
+  idle engine first.
+* **Preload is polite.** It skips (never waits) when free RAM is under about 4 GB or another model is loading.
+* **Below-normal priority while loading**, so the desktop stays responsive; back to normal when the model is ready.
+* **Hard disk tip.** On Windows the app asks once (PowerShell, Get-PhysicalDisk MediaType) whether it is installed on a
+  spinning disk. If so, Settings shows a one-time tip suggesting an SSD (with a **Got it** button). It fails quietly.
+
 ## New in 1.4.7
 
 ### Mic sensitivity
@@ -553,6 +572,8 @@ tts_worker.py    XTTS-v2 / FreeVC model process (loads on first use; ended after
 model_host.py    starts, talks to and stops those model processes (lazy start, idle checks, in-process mode for the exe)
 memory_manager.py  preload / "Unload models after idle" settings, idle reaper, Live guard, RAM / GPU memory readouts
 preload.py         1.4.8 background model preloading (one run at a time, never crashes startup)
+loadguard.py       1.4.8 global model-load gate: one load at a time, RAM / VRAM checks, unload idle engines, low priority while loading
+driveinfo.py       1.4.8 detects a spinning-disk install (one-time SSD tip)
 pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
 voice_trainer.py Train this voice: dataset prep, background job (state, resume, cancel), trained-model selection
 train_queue.py   Training queue: one job at a time, auto-start, persistence in data/training/queue.json

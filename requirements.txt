@@ -20,3 +20,5 @@ yt-dlp
 # Native desktop window (WebView2 on Windows, Cocoa on macOS). Linux is optional (needs GTK or Qt).
 # run.bat also installs this into an *existing* venv if it is missing (not only on first create).
 pywebview>=5; sys_platform == "win32" or sys_platform == "darwin"
+# free-RAM / process-priority readings for the model load safety (the app falls back to Windows APIs without it)
+psutil>=5.9

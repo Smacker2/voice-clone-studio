@@ -223,8 +223,9 @@ class TrainingManager:
     """One training job at a time (it needs the whole GPU). State is saved per voice, so the UI and a
     restarted app know where a job stopped; a stopped job resumes from its newest checkpoint."""
 
-    def __init__(self, data: Path, engines, voices_dir: Path, popen=None, library=None):
+    def __init__(self, data: Path, engines, voices_dir: Path, popen=None, library=None, gate=None):
         self.data = Path(data)
+        self.gate = gate                # loadguard.LoadGate (1.4.8): training's model load waits its turn and checks memory
         self.library = library          # library.Library (1.4.2) or None: clips then live in data/training/<voice>/clips
         self.engines = engines
         self.voices = Path(voices_dir)
@@ -710,8 +711,26 @@ class TrainingManager:
         return (self.tdir(vid) / "stop").exists()
 
     def _run_process(self, vid: str, batch: int, accum: int) -> tuple[int, dict]:
+        import loadguard
         cmd, env = self._cmd(vid, batch, accum)
         self._log(vid, "$ " + " ".join(cmd))
+        # 1.4.8: the trainer's model load is one of the heavy loads: wait for any other load to finish, make sure the
+        # PC has the memory (unloading idle engines first), and run the load at below-normal priority. The gate is
+        # released as soon as the trainer reports ready, so it is not held for the hours of training itself.
+        gate_cm = self.gate.load("train") if self.gate is not None else loadguard.no_gate()
+        try:
+            ticket = gate_cm.__enter__()
+        except loadguard.LoadRefused as e:
+            return 5, {"event": "fatal", "error": str(e)}
+        gate_open = [True]
+
+        def gate_release():
+            if gate_open[0]:
+                gate_open[0] = False
+                try:
+                    gate_cm.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001
+                    pass
         logf = open(self.tdir(vid) / "train.log", "a", encoding="utf-8", errors="replace")
         last: dict = {}
         try:
@@ -719,7 +738,9 @@ class TrainingManager:
                               encoding="utf-8", errors="replace", bufsize=1, env=env, **se._popen_kw())
         except Exception as e:  # noqa: BLE001
             logf.close()
+            gate_release()
             return 2, {"event": "fatal", "error": f"could not start the trainer: {e}"}
+        ticket.attach(getattr(proc, "pid", None))
         with self._lock:
             self._proc = proc
         killer = threading.Thread(target=self._watch_cancel, args=(vid, proc), daemon=True)
@@ -734,10 +755,13 @@ class TrainingManager:
                 except ValueError:
                     continue
                 last = ev
+                if ev.get("event") in ("ready", "fatal", "oom", "done", "cancelled"):
+                    gate_release()          # loaded (or failed): other loads may go ahead, priority goes back to normal
                 self._on_event(vid, ev)
             rc = proc.wait()
         finally:
             logf.close()
+            gate_release()
         return rc, last
 
     def _watch_cancel(self, vid: str, proc) -> None:

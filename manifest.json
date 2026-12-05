@@ -1,10 +1,10 @@
 {
   "version": "1.4.8",
-  "notes": "Models now preload in the background shortly after the app opens, so Live starts much faster. The header shows Loading models\u2026 then Ready; pressing Live or Convert during the preload just waits for the same load. New Settings: Preload models at startup (on by default), Load models now, and Unload models after idle (off by default; 15/30/60 min), which replaces Free memory when idle. If it can't preload (no NVIDIA card, low free graphics memory, out of memory) it logs it and the models load on first use as before.",
+  "notes": "Models now preload in the background shortly after the app opens, so Live starts much faster (header shows Loading models\u2026 then Ready; Settings: Preload models at startup, Load models now, Unload models after idle). New load safety to stop PC lock-ups on loading: only one model loads at a time (voice, text-to-speech, training), free RAM and graphics memory are checked first, idle models are unloaded to make room, and if there still isn't enough memory the app tells you instead of loading anyway. Preload skips when memory is low, models load at lower priority so the desktop stays responsive, and Settings shows a one-time tip if the app is on a hard disk instead of an SSD.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "79acd21375a0132592a455096feefe1e6f65daa88026d36115f1c681eb526376"
+      "sha256": "4cbd1f11dd093ba42911d30f462233fe3ba5eee4fe39c69482ba0e9330cb3b9d"
     },
     {
       "path": "amd_gpu.py",
@@ -51,6 +51,10 @@
       "sha256": "beedc400d9ff99bd92b8e0e664894c1a549a0d21606f17f4ff0ed0ef3ef371c9"
     },
     {
+      "path": "driveinfo.py",
+      "sha256": "db68d384c256f249fee30c3a1f57f4d43ea2a4fd545dae72138f074451945026"
+    },
+    {
       "path": "exporter.py",
       "sha256": "e499e804e0345b1161f13c9af4e537b36f12a99e0974b8c2b458f6b649671831"
     },
@@ -79,6 +83,10 @@
       "sha256": "510b2b1597fa919b2525355764f7188c525c895c50889c9c1018800eefe443c9"
     },
     {
+      "path": "loadguard.py",
+      "sha256": "156dbe15f8639da223d2425288a1d7e99e11ca4c168c51b3a54e96903fbfd870"
+    },
+    {
       "path": "loudness.py",
       "sha256": "ec0c2008a48ecb2d05bc72ad319923325067ff79ebd8111869d637b9b4af94d7"
     },
@@ -96,7 +104,7 @@
     },
     {
       "path": "model_host.py",
-      "sha256": "db9e58bd879bd01f51babe856595cddab1e46d636f7a11f79357f802909cbf66"
+      "sha256": "8641b3e34b1dd057d5a046ce6a65090aaac7e0da00491ed91afb9434b1c406c3"
     },
     {
       "path": "pitch.py",
@@ -124,7 +132,7 @@
     },
     {
       "path": "requirements.txt",
-      "sha256": "6bc5f47bffcf34f17c63757f452b9f2b7d36c43219a384e4b854249f7b12ba23"
+      "sha256": "f98c87a0b8773b05ab90ea5b690e370612836f1a7cd2bbe7dbfdb0bf09b10a0d"
     },
     {
       "path": "run.bat",
@@ -136,7 +144,7 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "f1e6ae5474e8a1a7fd6a016016b2852411d3bca8220b996b2e38b3a72f6f604a"
+      "sha256": "07249de1a993a4dbc65d3fc292740c7b782a452b6c146426a5eb8b1e3eeea167"
     },
     {
       "path": "seedvc_train.py",
@@ -148,11 +156,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "59d9ef2c7d81be908802f38b7a027cba1d016fcec3ffd41337bb8c338295dc95"
+      "sha256": "ae7056055fcc8f8fd307370ba7bcd54a6a799c3e88f3c1e84385e0fbbee46bfb"
     },
     {
       "path": "static/app.js",
-      "sha256": "d6c5f73c775d19f047f24d7b73dee0d44206b3633d7b714783d2faad4e7a6560"
+      "sha256": "21fe3f4a6378cf934111f20ead82eb1ba0ba8b491cb3e77de117136c35e65650"
     },
     {
       "path": "static/favicon.ico",
@@ -168,7 +176,7 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "bb8fb495875ca23cff65d794b7bb01dbca12ce3da1a468d2e17bbf47fe6b6047"
+      "sha256": "641f67e10790f205aaaaf3f12e86f268e8dd94b16acf3a1e26556341c2948df2"
     },
     {
       "path": "static/micpick.js",
@@ -204,7 +212,7 @@
     },
     {
       "path": "voice_trainer.py",
-      "sha256": "f10d51848a8c2e0ca08bbd0ba1fbb7e12a29968e9150eb4758c670659839c7f9"
+      "sha256": "6245365826571ea4c8f17fbc94aea68a7239531b9b938bffbc720c117a04e4ec"
     },
     {
       "path": "winaudio.py",

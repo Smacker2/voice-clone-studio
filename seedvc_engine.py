@@ -669,8 +669,9 @@ class WorkerError(Exception):
 class Worker:
     """Keeps one Seed-VC worker process warm and sends it convert requests (serialised)."""
 
-    def __init__(self, paths: Paths, popen=None, start_timeout: float = 600.0):
+    def __init__(self, paths: Paths, popen=None, start_timeout: float = 600.0, gate=None):
         self.p = paths
+        self.gate = gate      # loadguard.LoadGate (1.4.8): one heavy load at a time, memory checked first
         self.popen = popen or subprocess.Popen
         self.start_timeout = start_timeout
         self.proc = None
@@ -762,6 +763,15 @@ class Worker:
         if self.alive() and self.status == "ready":
             return self.info
         self._kill()
+        import loadguard
+        try:
+            with (self.gate.load("seedvc") if self.gate is not None else loadguard.no_gate()) as ticket:
+                return self._spawn_and_wait(ticket)
+        except loadguard.LoadRefused:
+            self.status, self.error = "stopped", None     # not a failure of the engine: nothing was started
+            raise
+
+    def _spawn_and_wait(self, ticket) -> dict:
         self.status, self.error = "starting", None
         self.p.engines.mkdir(parents=True, exist_ok=True)
         logf = open(self.p.worker_log, "a", encoding="utf-8", errors="replace")
@@ -787,6 +797,7 @@ class Worker:
             raise WorkerError(self.error) from e
         self._lines = queue.Queue()
         threading.Thread(target=self._reader, args=(self.proc.stdout,), daemon=True, name="seedvc-reader").start()
+        ticket.attach(getattr(self.proc, "pid", None))      # below-normal priority while it loads
         try:
             ev = self._read_json(self.start_timeout)
         except WorkerError as e:
@@ -1106,10 +1117,10 @@ class EngineManager:
     MAX_FAILS = 2
 
     def __init__(self, paths: Paths, installer: Installer | None = None, worker: Worker | None = None,
-                 detect=None):
+                 detect=None, gate=None):
         self.p = paths
         self.installer = installer or Installer(paths)
-        self.worker = worker or Worker(paths)
+        self.worker = worker or Worker(paths, gate=gate)
         self.settings = VoiceSettings(paths.voice_settings)
         self._detect = detect or detect_nvidia
         self._gpu = None

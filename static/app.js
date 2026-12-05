@@ -27,6 +27,7 @@
       preloading = pre.state === "waiting" || pre.state === "loading";
       $("modelPill").title = pre.state === "error" ? "Preload problem: " + (pre.error || "") : "";
       if (preloading && !generating) setPill($("modelPill"), $("modelPillText"), "loading", pre.message || "Loading models…");
+      else if (!generating && s.load && s.load.waiting > 0) setPill($("modelPill"), $("modelPillText"), "loading", "Waiting for another model to finish loading…");
       else if (!generating && pre.state === "ready" && pre.models_loaded && s.status !== "error") setPill($("modelPill"), $("modelPillText"), "ready", "Ready");
       else if (generating && s.status === "loading") setPill($("modelPill"), $("modelPillText"), "loading", s.message || "Loading the model…");
       else if (generating) setPill($("modelPill"), $("modelPillText"), "generating", "Generating…");
@@ -1418,6 +1419,9 @@
     // a value saved by an older version (1, 2, 5, 10 min) is still shown
     if (set.free_when_idle && ![...sel.options].some(o => o.value === String(set.idle_minutes))) sel.add(new Option(set.idle_minutes + (set.idle_minutes === 1 ? " minute" : " minutes"), set.idle_minutes));
     sel.value = set.free_when_idle ? String(set.idle_minutes) : "0";
+    const dr = m.drive || {};
+    $("hddTip").hidden = !dr.tip;
+    if (dr.hdd) $("hddLetter").textContent = dr.hdd;
     const ev = (m.events || []).slice(-1)[0];
     $("memNote").textContent = memMsg || (ev ? "Last freed: " + ev.resource + " (" + ev.why + ", " + fmtIdle(ev.ago_s) + " ago)." : "");
   }
@@ -1432,6 +1436,7 @@
     try { memMsg = ""; paintMemory(await api("/api/memory/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) })); }
     catch (e) { memMsg = e.message; pollMemory(); }
   }
+  $("hddTipOk").onclick = async () => { $("hddTip").hidden = true; try { await api("/api/drive/dismiss", { method: "POST" }); } catch (e) { /* shown again next time */ } };
   $("preloadToggle").onchange = () => saveMemory({ preload_at_startup: $("preloadToggle").checked });
   $("memIdleMin").onchange = () => {
     const m = parseInt($("memIdleMin").value, 10);
