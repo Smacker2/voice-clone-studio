@@ -67,7 +67,26 @@ def _storage_dir() -> Path:
     else:
         base = ROOT / "data" / "webview"
     base.mkdir(parents=True, exist_ok=True)
+    _clear_stale_web_cache(base)
     return base
+
+
+def _clear_stale_web_cache(base: Path) -> None:
+    """1.4.4: after an update, drop the window's HTTP cache so the new UI files load (keeps settings/storage)."""
+    try:
+        ver = (ROOT / "version.txt").read_text(encoding="utf-8").strip()
+    except Exception:
+        ver = ""
+    marker = base / "ui-version.txt"
+    try:
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() == ver:
+            return
+        import shutil
+        for sub in ("Cache", "Code Cache", "GPUCache"):
+            shutil.rmtree(base / "EBWebView" / "Default" / sub, ignore_errors=True)
+        marker.write_text(ver, encoding="utf-8")
+    except Exception:
+        pass
 
 
 def start_backend():

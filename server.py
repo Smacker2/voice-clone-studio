@@ -335,6 +335,16 @@ def cleanup_old(folder: Path, max_age=3600):
 
 app = FastAPI(title="Phantom Voices")
 
+
+@app.middleware("http")
+async def _no_stale_ui(request, call_next):
+    # 1.4.4: the desktop window keeps a disk cache; without this an update can leave old app.js/style.css in use
+    resp = await call_next(request)
+    p = request.url.path
+    if not p.startswith("/api/") and (p == "/" or p.endswith((".html", ".js", ".css"))):
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return resp
+
 update_state = {
     "checking": False, "busy": False, "available": None, "error": None,
     "message": None, "dismissed": False,

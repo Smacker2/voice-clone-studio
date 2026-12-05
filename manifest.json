@@ -1,6 +1,6 @@
 {
-  "version": "1.4.3",
-  "notes": "Export / Import voices (.pvoice) and a Sync folder; Settings menu; global hotkey for the live effect (Ctrl+Alt+V); 6 themes; Clean Uninstall; AMD GPU notice; Report a bug with logs.",
+  "version": "1.4.4",
+  "notes": "Fix: Settings button (and other 1.4.3 features) not working after updating, caused by the app window keeping old interface files cached. The app now clears that cache after each update.",
   "files": [
     {
       "path": "README.md",
@@ -56,7 +56,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "c69ea45e8ec516ec4a7786013b7815311bc41f4c677933b05cd8878a2372718f"
+      "sha256": "5f612664f889c19e1089a5e9dbcd0f9bb239893c67d35bdb9b72821734d509e2"
     },
     {
       "path": "launch-hidden.vbs",
@@ -64,7 +64,7 @@
     },
     {
       "path": "launcher.py",
-      "sha256": "48cf5181e65c588a2e71b196d9e6a22ce457cfea0dcbbd2dfcc72d8fb6203bb3"
+      "sha256": "853b76bf584a34d593c2a881c2c38f1e1bb29ee56c9e16fe888d632cc3642dc5"
     },
     {
       "path": "library.py",
@@ -124,7 +124,7 @@
     },
     {
       "path": "server.py",
-      "sha256": "17f3ed9a6f2abbe6b38d4ff23bc6d17834facad0badae61a3e4462037b11429c"
+      "sha256": "b604d63ca41e6f2d899eaedb73e92e8a32286d3f17f4a4e80a2f88b2868918e5"
     },
     {
       "path": "static/app.js",
@@ -144,7 +144,7 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "54b76de474c5e27a684e87938bc11e714c2cc4e53424ad99c57754142acb8ae0"
+      "sha256": "0141b0e98e894aa3ea62889bc9e71b4885ff7a97794759f7acc85e32529df0a9"
     },
     {
       "path": "static/style.css",
@@ -172,7 +172,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "bd31e8d9cf8d14a1e9e3fdf3b9f6a524819aed0d1b14627523c6765767c7d8f1"
+      "sha256": "d03d8b268b4171328ac2458ce8ca82d69a1fde38469d4e4faae4f8fa8d8a5e35"
     },
     {
       "path": "voice_trainer.py",
