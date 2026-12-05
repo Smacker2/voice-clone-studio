@@ -406,3 +406,5 @@ html:not(.custom-frame) .settings-menu{top:12px}
 .report-box textarea{width:100%;min-height:0;font-size:13.5px}
 #crashBanner{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 #crashBanner[hidden]{display:none}
+
+.progress.det .bar{animation:none;transition:width .4s ease}

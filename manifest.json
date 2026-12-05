@@ -1,10 +1,10 @@
 {
-  "version": "1.4.4",
-  "notes": "Fix: Settings button (and other 1.4.3 features) not working after updating, caused by the app window keeping old interface files cached. The app now clears that cache after each update.",
+  "version": "1.4.5",
+  "notes": "1.4.5: one-click Discord audio setup. On Windows the button now downloads, verifies (zip + VB-Audio signature), extracts and silently installs VB-Audio Cable (-i -h) through a single UAC prompt, waits for the devices, selects CABLE Input and, while Live runs, makes CABLE Output the Windows default microphone (restored when Live stops or the app quits; Settings toggle). The app never records from a virtual cable (new microphone picker) and never monitors into one (Auto output). The app also remembers sound devices by name instead of number (fixes audio going to the wrong speakers after Windows changes its default).",
   "files": [
     {
       "path": "README.md",
-      "sha256": "4764023019cd5288527d4223a7b14a660136ca6283983f80895e385f264581ab"
+      "sha256": "f33562c1ec2d97f64d1a5950dee7ad98e6672833878d36bfe5541d592149db65"
     },
     {
       "path": "amd_gpu.py",
@@ -28,7 +28,7 @@
     },
     {
       "path": "audio_out.py",
-      "sha256": "9904b9348dbb0c5ea2fe8f714dfb9ee36bbe384d66966d28812514045c3b7d83"
+      "sha256": "30b77a334d964dc3eea60affdc8d8fa022997ebc00b58b9c2a68767e4dbe4b05"
     },
     {
       "path": "bugreport.py",
@@ -44,7 +44,7 @@
     },
     {
       "path": "discord_plugin.py",
-      "sha256": "feec011513f6c16b6858461eeb3039ff77cdaf42c5b9a56db89ba82eb4545b2a"
+      "sha256": "beedc400d9ff99bd92b8e0e664894c1a549a0d21606f17f4ff0ed0ef3ef371c9"
     },
     {
       "path": "exporter.py",
@@ -56,7 +56,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "5f612664f889c19e1089a5e9dbcd0f9bb239893c67d35bdb9b72821734d509e2"
+      "sha256": "7ec9582682020ae84255fafe5001c52c5090bb1f1fd67f4c0a164c029b756f39"
     },
     {
       "path": "launch-hidden.vbs",
@@ -73,6 +73,10 @@
     {
       "path": "memory_manager.py",
       "sha256": "addcc797d1797fe54f07055f9169fa1d41b3c6a70fc33808ee2852116872f746"
+    },
+    {
+      "path": "mic_default.py",
+      "sha256": "3f5db1ec58a5cd7dc2b422bfb4f25f7bdbafc61b13ae722c7e695ed1fd708154"
     },
     {
       "path": "model_host.py",
@@ -124,11 +128,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "b604d63ca41e6f2d899eaedb73e92e8a32286d3f17f4a4e80a2f88b2868918e5"
+      "sha256": "098bd78c35d4e65bca17f60b14777c694ec3eaca2760cf2e03ed4128da30c1a7"
     },
     {
       "path": "static/app.js",
-      "sha256": "552170d000cdedd44a105ab962bca85429ce3a91b626a9701e55ca694ba0e63d"
+      "sha256": "74525fb37b676778dbadc39c2748dd7417de101bd3d4d0e6a78d28eb23fe8315"
     },
     {
       "path": "static/favicon.ico",
@@ -144,11 +148,15 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "0141b0e98e894aa3ea62889bc9e71b4885ff7a97794759f7acc85e32529df0a9"
+      "sha256": "cd746fe4bcfcd4a8a5cafec4d9af9541a14d43fbe8fab6e6c3d36272897d5736"
+    },
+    {
+      "path": "static/micpick.js",
+      "sha256": "411ced8b41b2cba8cfdc8e83f181c5ff20955c9b50a56085a8124b39ef005117"
     },
     {
       "path": "static/style.css",
-      "sha256": "f10472339a7550904c6328909b1db3ed78d71cd78c81b40747f8f0aa22997ff4"
+      "sha256": "887298774388483b4364d8c218ecbe90a7f23591631dd9b2ae2bb99f31fd694c"
     },
     {
       "path": "static/worklet.js",
@@ -172,11 +180,15 @@
     },
     {
       "path": "version.txt",
-      "sha256": "d03d8b268b4171328ac2458ce8ca82d69a1fde38469d4e4faae4f8fa8d8a5e35"
+      "sha256": "f43a0292c674542a2d676a0f4f588a7ffbe1cbac25090df344b12ff1279f7820"
     },
     {
       "path": "voice_trainer.py",
       "sha256": "f10d51848a8c2e0ca08bbd0ba1fbb7e12a29968e9150eb4758c670659839c7f9"
+    },
+    {
+      "path": "winaudio.py",
+      "sha256": "66fbebca6aac5d6446458ac5527ebab1a66d14e2c55e67bdc9081016dcbecd3b"
     },
     {
       "path": "windowframe.py",

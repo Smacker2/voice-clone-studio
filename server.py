@@ -27,6 +27,7 @@ from pydantic import BaseModel
 import atexit
 import audio_out
 import discord_plugin
+import mic_default
 import pitch
 import refprep
 import exporter
@@ -126,6 +127,19 @@ LIVEFX = hotkey_mod.LiveFx(beeper=hotkey_mod.default_beeper)
 HOTKEY = hotkey_mod.HotkeyManager(DATA, LIVEFX)
 atexit.register(HOTKEY.stop)
 SYNC = portability.SyncScanner()
+# 1.4.5: while Live runs, the virtual cable's output is the system default microphone (so Discord, which follows the
+# default, hears the converted voice); the user's own default is remembered in data/ and put back afterwards
+MIC = mic_default.DefaultMic(DATA)
+discord_plugin.set_default_mic(MIC)
+discord_plugin.set_live_probe(lambda: ACTIVITY.live_active())
+atexit.register(lambda: MIC.restore("app quit"))
+def _mic_restore_if_idle():
+    if not ACTIVITY.live_active():          # a new Live session may have started meanwhile
+        MIC.restore("Live stopped")
+
+
+if not os.environ.get("VCS_SKIP_MIC"):
+    threading.Thread(target=MIC.recover_on_start, daemon=True, name="mic-recover").start()  # app was killed last time?
 
 _LAZY_XTTS_MSG = "Loads the first time you generate speech (frees its memory again when idle)"
 _LAZY_VC_MSG = "Not loaded yet (loads the first time you use Live)"
@@ -864,6 +878,21 @@ def discord_plugin_job():
     return discord_plugin.job_public()
 
 
+class DiscordMicReq(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/discord-plugin/mic")
+def discord_mic_get():
+    """The automatic default-microphone switch: Settings toggle, whether it is active now, and the user's real mic name."""
+    return MIC.public()
+
+
+@app.post("/api/discord-plugin/mic")
+def discord_mic_set(req: DiscordMicReq):
+    return MIC.set_enabled(req.enabled)
+
+
 
 # ------------------------------------------------------------------ live voice changer
 LIVE_IN_SR = 16000
@@ -1303,9 +1332,11 @@ async def ws_live(ws: WebSocket):
                     if not live_counted:
                         live_counted = True
                         ACTIVITY.live_enter()      # nothing is freed from under a running Live session
+                    dmic = await run_in_threadpool(MIC.apply)     # Discord follows the system default microphone
                     await ws.send_json({"type": "ready", "voice_id": vid, "backend": router.backend,
                                         "engine": session_engine, "engine_label": seedvc_engine.ENGINE_LABELS[session_engine],
-                                        "mode": "Live (voice conversion, near-live, phrase by phrase)"})
+                                        "mode": "Live (voice conversion, near-live, phrase by phrase)",
+                                        "discord_mic": {"ok": dmic.get("ok"), "message": dmic.get("message", "")}})
                 elif data.get("type") == "voice":      # switch voice mid-session
                     try:
                         voice_ref_path = voice_ref(data.get("voice_id"))
@@ -1338,6 +1369,8 @@ async def ws_live(ws: WebSocket):
     finally:
         if live_counted:
             ACTIVITY.live_exit()
+            if not ACTIVITY.live_active():     # last Live session ended: give the user's own microphone back
+                threading.Thread(target=_mic_restore_if_idle, daemon=True).start()
         if task:
             await q.put(None)
             try:

@@ -268,18 +268,29 @@ Wear headphones, or switch the monitor off.
 
 In **Discord → Voice & Video → Input Device** choose the virtual device's microphone side.
 
-#### Install Discord audio plugin (in the app)
-The Live tab has an **Install Discord audio plugin** button and a short status line that shows whether a virtual
-mic is already detected (`Virtual mic: … - ready` or `not found`).
+#### Set up Discord audio (one click, in the app)
+The Live tab has a **Set up Discord audio (one click)** button with a progress bar and step list, and a status line that
+shows whether a virtual mic is already detected (`Virtual mic: … - ready` or `not found`).
 
-* **Windows** – the button downloads the official **VB-Audio Cable** pack from `download.vb-audio.com` and opens
-  `VBCABLE_Setup_x64.exe` (or the 32-bit setup) with a Windows security (UAC) prompt. The driver is **not**
-  installed silently; you approve the prompt and finish the official installer. A reboot may be needed before
-  the device appears. When `CABLE Input` is detected, the app selects it as the virtual-mic output automatically.
-  In Discord, set Input Device to **CABLE Output (VB-Audio Virtual Cable)**.
+* **Windows** – one click does everything (1.4.5): it checks whether VB-Audio Cable is already installed (then nothing is
+  downloaded), otherwise downloads the official **VB-Audio Cable** pack from `download.vb-audio.com`, checks the zip and the
+  installer's Authenticode signature (must be valid and signed by VB-Audio), extracts it and runs
+  `VBCABLE_Setup_x64.exe` (or the 32-bit setup) elevated with VB-Audio's own silent switches `-i -h`. You approve **one
+  Windows security (UAC) prompt**, because installing a driver cannot be done without it. (Some PCs also show Windows' own
+  "Install this device software?" dialog; no installer can suppress that one. Choose Install.) The app then waits up to
+  about 30 s for the CABLE devices, refreshes its audio device list, and selects `CABLE Input` as the virtual-mic output.
+  If the device still does not appear it says plainly that **a restart is needed** and does not claim success.
+  **Discord hears it automatically**: while Live runs, the app makes `CABLE Output` the Windows default microphone (both the
+  Console and the Communications default) and puts your own microphone back when Live stops, when the app closes, or (if
+  the app was killed) the next time it starts. Discord follows the Windows default as long as its Input Device is
+  **Default**, which is Discord's own default. If your Discord is pinned to a specific microphone, choose **Default** (or
+  `CABLE Output`) once in Discord → Settings → Voice & Video. Discord's own files are never touched. Turn this off in
+  Settings → Live & hotkey → Discord microphone. No extra Python package is needed (Windows COM through `ctypes`).
+  The app itself only ever records from a real microphone (pick it under Outputs → *Your microphone*; by default the
+  first non-virtual input) and never plays its monitor into a virtual cable (*Auto* picks a USB headset or other real
+  output first). Sound devices are remembered by name (full WASAPI name when there is one), never by a number, because
+  Windows reorders its device list when the default changes; old numbered settings are migrated when the app starts.
   VB-Audio Cable is **donationware** — please support the author at https://vb-audio.com/Cable/.
-  This app never bundles the driver and will not report success unless it can see the device (or it will say plainly
-  that a reboot may be required).
 * **macOS** – the button runs `brew install blackhole-2ch` if Homebrew is installed; otherwise it shows the official
   download link https://existential.audio/blackhole/. In Discord, set Input Device to **BlackHole 2ch**.
 * **Linux** – no extra plugin is downloaded. The button just reports whether the PulseAudio / PipeWire virtual mic
@@ -482,7 +493,10 @@ amd_gpu.py       1.4.3 AMD GPU detection and "coming in 1.5.0" notice (no AMD ba
 bugreport.py     1.4.3 data/logs (rotating app.log, crash files), Report a bug zip and the prefilled GitHub issue link
 exporter.py      Export voice for Chatterbox (zip: ref.wav, README, voice.json, optional Seed-VC model)
 audio_out.py     monitor + virtual-mic output router (sounddevice / PulseAudio / mock backends)
-discord_plugin.py  Live-tab button: official VB-Audio / BlackHole / Linux detection
+discord_plugin.py  Live-tab button: one-click VB-Audio (Windows) / BlackHole / Linux detection
+mic_default.py   while Live runs: virtual mic = system default microphone, then restore (Windows, macOS optional)
+winaudio.py      Windows default audio device control through IPolicyConfig (ctypes)
+static/micpick.js  which real microphone the app records from (never a virtual cable)
 launcher.py      native desktop window (WebView2 / pywebview) + server; used by run.bat and the Windows exe
 launch-hidden.vbs  no-console start used by the Desktop shortcut
 create-shortcut.bat  puts “Phantom Voices” on your Desktop

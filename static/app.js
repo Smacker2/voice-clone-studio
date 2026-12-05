@@ -183,11 +183,61 @@
     g.stroke(); raf = requestAnimationFrame(drawWave);
   }
   const fmt = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+  // 1.4.5: the app never records from a virtual cable. While Live runs the cable is the Windows default microphone, so
+  // the default cannot be trusted: pick a real microphone by id (saved choice, else the first non-virtual input).
+  const MIC_KEY = "pvMicChoice";
+  function savedMic() { try { return JSON.parse(localStorage.getItem(MIC_KEY) || "null") || {}; } catch (e) { return {}; } }
+  async function listInputs() {
+    let devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+    if (!devs.some(d => d.label)) {            // names stay hidden until the page has had microphone permission once
+      try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop()); } catch (e) { return devs; }
+      devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+    }
+    return devs;
+  }
+  async function pickRealMic() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices || !window.PVMic) return null;
+    const devs = await listInputs();
+    if (!devs.some(d => d.label)) return null;
+    let hint = "";
+    try { const info = await api("/api/discord-plugin/mic"); hint = (info && info.real_mic) || ""; } catch (e) { /* ignore */ }
+    const sv = savedMic();
+    const m = window.PVMic.chooseMic(devs, { savedId: sv.id, savedLabel: sv.label, hintLabel: hint });
+    if (!m) throw new Error("Only virtual microphones were found. Connect your real microphone.");
+    return m;
+  }
+  async function openMic(audio) {
+    const m = await pickRealMic();
+    return navigator.mediaDevices.getUserMedia({ audio: m ? { ...audio, deviceId: { exact: m.deviceId } } : audio });
+  }
+  // Audio settings: which microphone the app listens to
+  async function loadMicList() {
+    const sel = $("micDevice"); if (!sel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    let devs = [];
+    try { devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput"); } catch (e) { /* ignore */ }
+    const real = window.PVMic ? window.PVMic.realInputs(devs) : [];
+    const sv = savedMic();
+    sel.innerHTML = "";
+    sel.add(new Option("Auto (first real microphone)", ""));
+    real.forEach(d => sel.add(new Option(d.label, d.deviceId)));
+    sel.value = real.some(d => d.deviceId === sv.id) ? sv.id : "";
+    const hidden = devs.some(d => d.kind === "audioinput") && !devs.some(d => d.label);
+    $("micHint").textContent = hidden
+      ? "Microphone names appear after you record or start Live once and allow microphone access. Until then the app picks a real microphone for you."
+      : "The app only ever listens to a real microphone, never to the virtual cable (virtual devices are hidden here).";
+  }
+  if ($("micDevice")) {
+    $("micDevice").onchange = () => {
+      const o = $("micDevice").selectedOptions[0];
+      try { localStorage.setItem(MIC_KEY, JSON.stringify($("micDevice").value ? { id: $("micDevice").value, label: o.textContent } : {})); } catch (e) { /* ignore */ }
+    };
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener("devicechange", loadMicList);
+  }
   async function startRec() {
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       return sampleError("Recording is not supported in this browser. Use Chrome, Edge, Firefox or Safari, or upload a file.");
     }
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true } }); }
+    try { stream = await openMic({ echoCancellation: false, noiseSuppression: true }); }
     catch (e) { return sampleError("Microphone access was blocked or no microphone was found. Allow mic access for this page, or upload a file."); }
     clearSample(); $("sampleError").hidden = true;
     actx = new (window.AudioContext || window.webkitAudioContext)();
@@ -400,15 +450,17 @@
     const mon = $("monDevice"), vir = $("virtDevice");
     const c = audioInfo.config;
     mon.innerHTML = ""; vir.innerHTML = "";
-    mon.add(new Option("This browser's default output", "browser"));
+    mon.add(new Option("Auto (your real speakers or headset)", "auto"));
     audioInfo.devices.forEach(d => {
-      mon.add(new Option(d.name + (d.virtual ? "  (virtual)" : ""), d.id));
+      if (!d.virtual) mon.add(new Option(d.name, d.id));       // never offer a virtual cable as the monitor
       vir.add(new Option(d.name + (d.virtual ? "  (virtual)" : ""), d.id));
     });
+    mon.add(new Option("This browser's default output (follows Windows' default)", "browser"));
     if (!audioInfo.devices.length) vir.add(new Option(audioInfo.available ? "No output devices found" : "No audio backend (see setup)", ""));
     mon.value = c.monitor_device; vir.value = c.virtual_device || "";
     $("monEnabled").checked = c.monitor_enabled; $("monVol").value = Math.round(c.monitor_volume * 100); $("monVolVal").textContent = $("monVol").value + "%";
-    $("monStatus").textContent = audioInfo.monitor_status;
+    $("monStatus").textContent = audioInfo.monitor_status + (audioInfo.monitor_warning ? " — " + audioInfo.monitor_warning : "");
+    loadMicList();
     const vs = $("virtStatus"); vs.textContent = audioInfo.virtual_status; vs.className = "vstatus " + (audioInfo.virtual_ready ? "ok" : "bad");
     $("virtHint").textContent = audioInfo.virtual_ready ? audioInfo.virtual_hint : "Install a virtual cable (see “Virtual microphone setup” below), restart the app, then pick it here.";
   }
@@ -418,7 +470,7 @@
     $("monVolVal").textContent = $("monVol").value + "%";
     try { audioInfo = await api("/api/audio", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); } catch (e) {}
     if (audioInfo) {
-      $("monStatus").textContent = audioInfo.monitor_status;
+      $("monStatus").textContent = audioInfo.monitor_status + (audioInfo.monitor_warning ? " — " + audioInfo.monitor_warning : "");
       const vs = $("virtStatus"); vs.textContent = audioInfo.virtual_status; vs.className = "vstatus " + (audioInfo.virtual_ready ? "ok" : "bad");
       $("virtHint").textContent = audioInfo.virtual_ready ? audioInfo.virtual_hint : "";
     }
@@ -434,18 +486,17 @@
 
   // ------------------------------------------------------------ Discord audio plugin
   const PLUGIN_STEPS = {
-    windows: ["Downloading official driver…", "Extracting…", "Waiting for the installer (UAC)…", "Checking for CABLE Input…"],
+    windows: ["Checking for the virtual cable…", "Downloading the official driver…", "Extracting…", "Checking the signature…",
+              "Installing the driver (approve the one Windows prompt)…", "Waiting for the CABLE devices…", "Setting up this app…"],
     macos:   ["Installing BlackHole…", "Checking for BlackHole 2ch…"],
     linux:   ["Checking for a virtual microphone…"],
   };
   let pluginInfo = null, pluginBusy = false;
   function pluginStepIndex(os, step) {
     if (os === "windows") {
-      if (step === "downloading") return 0;
-      if (step === "extracting") return 1;
-      if (step === "launching" || step === "starting") return 2;
-      if (step === "detecting") return 3;
-      if (["done", "need_reboot", "error"].includes(step)) return 4;
+      const order = { starting: 0, checking: 0, downloading: 1, extracting: 2, verifying: 3, launching: 4, installing: 4, detecting: 5, configuring: 6 };
+      if (step in order) return order[step];
+      if (["done", "need_reboot", "error"].includes(step)) return 7;
       return 0;
     }
     if (os === "macos") {
@@ -464,11 +515,20 @@
     ol.hidden = false; ol.innerHTML = "";
     labels.forEach((txt, i) => {
       const li = document.createElement("li");
-      li.className = err && i === Math.min(idx, labels.length - 1) ? "active" : (i < idx ? "done" : i === idx ? "active" : "");
+      const finished = step === "done" || (step === "need_reboot" && i < idx);
+      li.className = err && i === Math.min(idx, labels.length - 1) ? "active" : (i < idx || finished ? "done" : i === idx ? "active" : "");
       li.innerHTML = '<span class="s"></span><span></span>';
-      li.lastChild.textContent = i < idx ? txt.replace("…", "") + " ✓" : txt;
+      li.lastChild.textContent = i < idx || finished ? txt.replace("…", "") + " ✓" : txt;
       ol.appendChild(li);
     });
+  }
+  function renderPluginBar(job) {
+    const wrap = $("pluginBarWrap"), bar = $("pluginBar"), pct = $("pluginPct");
+    const running = job && !["idle", "done", "error", "need_reboot", "need_manual", "missing"].includes(job.step);
+    const v = job && typeof job.progress === "number" ? Math.max(0, Math.min(100, job.progress)) : null;
+    const show = (running && v !== null) || (job && job.step === "done");
+    wrap.hidden = !show; pct.hidden = !show;
+    if (show) { const w = job.step === "done" ? 100 : v; bar.style.width = w + "%"; pct.textContent = w + "% · " + (job.message || ""); }
   }
   function applyPluginInfo(p) {
     pluginInfo = p;
@@ -492,7 +552,7 @@
       extra.innerHTML = 'No Homebrew found. You can download BlackHole 2ch from <a href="https://existential.audio/blackhole/" target="_blank" rel="noopener">existential.audio/blackhole</a>.';
       $("discordBlurb").appendChild(extra);
     }
-    $("pluginBtn").textContent = p.install_label || "Install Discord audio plugin";
+    $("pluginBtn").textContent = p.install_label || "Set up Discord audio (one click)";
     $("pluginBtn").disabled = pluginBusy;
   }
   async function loadPlugin() {
@@ -512,8 +572,9 @@
     $("pluginError").hidden = !(err || job.error);
     $("pluginError").textContent = job.error || "";
     renderPluginSteps(os, job.step, err);
+    renderPluginBar(job);
     if (job.message && !err) {
-      $("pluginNote").textContent = job.message + (job.progress != null && job.step === "downloading" ? " (" + job.progress + "%)" : "");
+      $("pluginNote").textContent = job.message;
     }
     if (job.step === "done" || job.step === "need_reboot" || job.step === "need_manual" || job.step === "missing") {
       pluginBusy = false;
@@ -522,7 +583,7 @@
         $("pluginDetect").textContent = "Virtual mic: " + (job.selected || "detected") + " - ready";
         $("pluginDetect").className = "vstatus ok";
       } else if (job.reboot_likely) {
-        $("pluginDetect").textContent = "Virtual mic: not confirmed yet — a reboot may be needed";
+        $("pluginDetect").textContent = "Virtual mic: not confirmed yet — restart your PC to finish";
         $("pluginDetect").className = "vstatus bad";
       }
       loadAudio();  // refresh device lists / auto-select
@@ -558,6 +619,25 @@
     }
   };
   $("pluginRefresh").onclick = () => { loadPlugin(); loadAudio(); };
+  // Settings → Live & hotkey: automatic default microphone while Live runs
+  async function loadDiscordMic() {
+    try {
+      const d = await api("/api/discord-plugin/mic");
+      const t = $("dmEnabled"); if (!t) return;
+      const row = t.closest("label"), note = $("dmNote"), head = row && row.previousElementSibling;
+      [row, note, head].forEach(el => { if (el) el.hidden = !d.supported; });
+      if (document.activeElement !== t) t.checked = d.enabled;
+      if (d.platform === "macos" && note) note.textContent = "Uses SwitchAudioSource (brew install switchaudio-osx) to make BlackHole 2ch the input while Live runs, and puts your input back afterwards.";
+    } catch (e) { /* ignore */ }
+  }
+  if ($("dmEnabled")) {
+    $("dmEnabled").onchange = async () => {
+      try { await api("/api/discord-plugin/mic", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: $("dmEnabled").checked }) }); }
+      catch (e) { $("dmEnabled").checked = !$("dmEnabled").checked; }
+      loadPlugin();
+    };
+    loadDiscordMic();
+  }
 
   // ------------------------------------------------------------ live voice changer
   let ws = null, liveCtx = null, liveStream = null, node = null, playCtx = null, browserGain = null, nextPlay = 0;
@@ -576,7 +656,7 @@
   async function startLive() {
     liveErr(""); if (!sample) return liveErr("Add or select a voice first.");
     if (!navigator.mediaDevices || !window.AudioWorklet) return liveErr("This browser does not support live audio. Use a recent Chrome, Edge or Firefox on http://127.0.0.1 or https.");
-    try { liveStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false } }); }
+    try { liveStream = await openMic({ echoCancellation: true, noiseSuppression: true, autoGainControl: false }); }
     catch (e) { return liveErr("Microphone access was blocked or no microphone was found. Allow mic access (works on localhost / https only)."); }
     running = true; $("liveBtnLabel").textContent = "■ Stop live"; $("liveBtn").classList.remove("primary");
     liveState("loading", "Connecting…"); lat = []; phrases = 0; $("phraseLog").innerHTML = "";
@@ -595,7 +675,7 @@
       if (m.type === "status") liveState("loading", m.message.length > 40 ? "Loading model…" : m.message);
       else if (m.type === "error") liveErr(m.message);
       else if (m.type === "notice") engineNotice(m.message);
-      else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); startMic(); refreshEngine(); }
+      else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); showDiscordMic(m.discord_mic); startMic(); refreshEngine(); }
       else if (m.type === "suggest") showSuggest(m);
       else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.bypass) liveState("ready", "Live · effect OFF (clean mic)"); else if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
       else if (m.type === "fx") { try { renderFx(m); } catch (e) {} }
@@ -635,7 +715,12 @@
     browserGain.gain.value = $("monVol").value / 100;
     nextPlay = Math.max(nextPlay, playCtx.currentTime + 0.05); s.start(nextPlay); nextPlay += ab.duration;
   }
+  function showDiscordMic(d) {
+    const el = $("liveDiscordNote"); if (!el) return;
+    el.textContent = d && d.message ? d.message : ""; el.hidden = !(d && d.message);
+  }
   function stopLive() {
+    showDiscordMic(null);
     running = false; $("liveBtnLabel").textContent = "▶ Start live"; $("liveBtn").classList.add("primary");
     try { ws && ws.close(); } catch (e) {} ws = null;
     try { node && node.disconnect(); } catch (e) {} node = null;
@@ -685,7 +770,7 @@
       return testErr("Recording is not supported in this window. Use Chrome, Edge, Firefox or Safari, or the desktop app.");
     }
     try {
-      testStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true } });
+      testStream = await openMic({ echoCancellation: false, noiseSuppression: true });
     } catch (e) {
       return testErr("Microphone access was blocked or no microphone was found. Allow mic access for this app, then try again.");
     }

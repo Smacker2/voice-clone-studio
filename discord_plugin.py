@@ -1,11 +1,20 @@
 """Install or detect a virtual-microphone 'plugin' so Discord can hear the live voice changer.
 
-Windows: download the official VB-Audio Cable pack (donationware) and launch its installer
-with a UAC prompt — never a silent elevated install.
+Windows (1.4.5, fully automatic after one button press): download the official VB-Audio Cable pack
+(donationware) from the official host, check the zip and the installer's Authenticode signature, extract it, and
+run VBCABLE_Setup_x64.exe (or the x86 one) elevated with its documented silent switches `-i -h` through ONE Windows
+UAC prompt. A UAC prompt cannot be skipped for a driver install, so that single approval is the only thing the
+user does. (Windows itself may also show its own "Install this device software?" driver dialog on some PCs; no
+installer can suppress that one.) Then the app waits for the CABLE devices to appear, refreshes its audio device
+list, selects CABLE Input as the app's virtual-mic output, and, while Live runs, makes CABLE Output the Windows
+default microphone (see mic_default.py) so Discord, whose Input Device is "Default" out of the box, picks it up.
+Discord's own files are never touched. This replaces the older "never silent / click through the installer" flow:
+Austin explicitly asked for it to be automated.
 macOS: `brew install blackhole-2ch` if Homebrew is present, otherwise point at the official download.
 Linux: the PulseAudio/PipeWire null sink already covers this; we only report detection.
 
 Hooks can be injected so the Windows/macOS paths can be tested on Linux without faking success.
+The silent switches `-i -h` are VB-Audio's own (forum.vb-audio.com, "VB-CABLE silent installation").
 """
 from __future__ import annotations
 
@@ -35,16 +44,32 @@ MAX_ZIP_BYTES = 40 * 1024 * 1024
 
 # Filled in by server.py so auto-select can talk to the live audio router.
 _router = None
+_mic = None          # mic_default.DefaultMic, set by server.py
+_live_probe = None   # callable -> bool, "is a Live session running right now"
 _hooks = None  # test doubles; None means real OS
 _job = {"step": "idle", "message": "", "error": None, "progress": None, "t": 0,
-        "detected": False, "reboot_likely": False, "selected": None}
-_lock = threading.Lock()
+        "detected": False, "reboot_likely": False, "selected": None, "mic": None}
+SILENT_ARGS = ("-i", "-h")          # VB-Audio's documented switches: install, hidden UI
+POLL_SECONDS = 2.0
+POLL_TRIES = 15                     # ~30 s for the new devices to show up
+SIGNER_HINTS = ("burel vincent", "vb-audio")   # Authenticode subject of VB-Audio's installer (Vincent Burel)
+_lock = threading.RLock()   # start_install() reads job_public() while holding it
 _busy = False
 
 
 def set_router(router):
     global _router
     _router = router
+
+
+def set_default_mic(mic):
+    global _mic
+    _mic = mic
+
+
+def set_live_probe(fn):
+    global _live_probe
+    _live_probe = fn
 
 
 def set_hooks(hooks=None):
@@ -78,8 +103,18 @@ class _RealHooks:
     def extract(self, zip_path: Path, dest: Path) -> Path:
         return safe_extract(zip_path, dest)
 
-    def launch_elevated(self, exe: Path) -> None:
-        launch_elevated_windows(exe)
+    def launch_elevated(self, exe: Path, args=SILENT_ARGS) -> int:
+        return launch_elevated_windows(exe, args)
+
+    def verify_signature(self, exe: Path):
+        return verify_signature_windows(exe)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def refresh_devices(self) -> None:
+        if _router is not None and hasattr(_router, "refresh_devices"):
+            _router.refresh_devices()
 
     def brew_install(self, formula: str) -> str:
         r = subprocess.run(["brew", "install", formula], capture_output=True, text=True, timeout=600)
@@ -193,21 +228,50 @@ def _ps_quote(path: str) -> str:
     return "'" + path.replace("'", "''") + "'"
 
 
-def launch_elevated_windows(exe: Path) -> None:
-    """Open the official installer with a UAC prompt. No silent / quiet flags."""
-    cmd = [
-        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-        "-Command",
-        "Start-Process -FilePath " + _ps_quote(str(exe)) + " -Verb RunAs -Wait",
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    if r.returncode != 0:
-        err = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+def launch_elevated_windows(exe: Path, args=SILENT_ARGS) -> int:
+    """Run the official installer elevated (one UAC prompt), hidden, and wait for it. Returns its exit code.
+
+    The installer must start in its own folder (it looks for the .inf/.sys/.cat files next to itself).
+    Raises RuntimeError when the UAC prompt is declined or the installer cannot start."""
+    arglist = ",".join(_ps_quote(a) for a in args)
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "try { $p = Start-Process -FilePath " + _ps_quote(str(exe)) +
+        " -ArgumentList " + arglist +
+        " -WorkingDirectory " + _ps_quote(str(Path(exe).parent)) +
+        " -Verb RunAs -PassThru -Wait; exit $p.ExitCode } "
+        "catch { [Console]::Error.WriteLine('LAUNCH_FAILED: ' + $_.Exception.Message); exit 1 }"
+    )
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, creationflags=flags)
+    err = (r.stderr or "").strip()
+    if "LAUNCH_FAILED" in err:
         raise RuntimeError(
-            "The installer did not start, or the Windows security prompt was cancelled. "
-            "Nothing was installed silently. You can try again, or install VB-Audio Cable yourself from "
-            + VB_CABLE_PAGE + ". (" + err[:300] + ")"
+            "The installer did not start. The Windows security prompt was probably declined, which is needed to install "
+            "a driver. Click the button again and choose Yes. (" + err.replace("LAUNCH_FAILED:", "").strip()[:300] + ")"
         )
+    return r.returncode
+
+
+def check_signature_output(text: str):
+    """Parse `Status|Subject` printed by verify_signature_windows. Returns (ok, detail)."""
+    status, _, subject = (text or "").strip().partition("|")
+    if status.strip().lower() != "valid":
+        return False, f"signature status: {status.strip() or 'unknown'}"
+    if not any(h in subject.lower() for h in SIGNER_HINTS):
+        return False, f"unexpected signer: {subject.strip()[:120]}"
+    return True, subject.strip()
+
+
+def verify_signature_windows(exe: Path):
+    script = ("$s = Get-AuthenticodeSignature -LiteralPath " + _ps_quote(str(exe)) +
+              "; $sub = ''; if ($s.SignerCertificate) { $sub = $s.SignerCertificate.Subject }; "
+              "Write-Output ($s.Status.ToString() + '|' + $sub)")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                       capture_output=True, text=True, timeout=120,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return check_signature_output(r.stdout)
 
 
 # ------------------------------------------------------------------ detection + status
@@ -220,13 +284,27 @@ def _match(devs, *frags):
     return None
 
 
-def detect_virtual(devs=None) -> dict:
+def _strict_cable_render(devs):
+    """A playback device that is VB-Cable's input side (not the 16-channel or Voicemeeter ones)."""
+    d = _match(devs, "cable input")
+    if d:
+        return d
+    for d in devs:
+        low = ((d.get("name") or "") + " " + (d.get("raw") or "")).lower()
+        if "virtual cable" in low and "16 ch" not in low:
+            return d
+    return None
+
+
+def detect_virtual(devs=None, strict: bool = False) -> dict:
     devs = list(devs if devs is not None else _h().devices())
     osn = _h().os_name()
     found = None
     kind = "none"
     if osn == "windows":
-        found = _match(devs, "cable input") or _match(devs, "vb-audio") or _match(devs, "cable")
+        found = _strict_cable_render(devs)
+        if not found and not strict:
+            found = _match(devs, "vb-audio") or _match(devs, "cable")
         kind = "vb-cable" if found else "none"
     elif osn == "macos":
         found = _match(devs, "blackhole")
@@ -279,17 +357,24 @@ def status() -> dict:
         "job": job_public(),
     }
     if osn == "windows":
+        mic = _mic.public() if _mic is not None else {"enabled": False}
         info["blurb"] = (
-            f"In Discord → Settings → Voice & Video, set Input Device to “{info['discord_input']}”. "
-            f"In this app, set Virtual mic output to “{info['app_output']}”. "
-            "VB-Audio Cable is donationware (please support the author at vb-audio.com/Cable). "
-            "A reboot may be needed after installing the driver."
+            f"Everything is set up for you. This app’s Virtual mic output is “{info['app_output']}”"
+            + (f", and while Live runs Windows uses “{info['discord_input']}” as the default microphone, so Discord hears the converted voice "
+               "as long as its Input Device is set to “Default” (Discord’s default). "
+               "If your Discord is pinned to a specific microphone, choose “Default” (or "
+               f"“{info['discord_input']}”) once in Discord → Settings → Voice & Video. "
+               "Your own microphone is put back when Live stops or the app closes. "
+               if mic.get("enabled") else
+               f". The automatic default-microphone switch is off in Settings, so in Discord → Settings → Voice & Video set Input Device to “{info['discord_input']}”. ")
+            + "VB-Audio Cable is donationware (please support the author at vb-audio.com/Cable)."
         )
-        info["install_label"] = "Install Discord audio plugin"
+        info["install_label"] = "Set up Discord audio (one click)"
         info["install_note"] = (
-            "Downloads the official VB-Audio Cable driver and opens its installer. "
-            "Windows will ask you to approve a security (UAC) prompt — the driver is not installed silently."
+            "One click does it all: downloads the official VB-Audio Cable driver, checks it, installs it, and sets up this app. "
+            "Windows will ask you to approve one security prompt (UAC), because installing a driver needs it. Click Yes and wait."
         )
+        info["auto_default_mic"] = mic
     elif osn == "macos":
         info["blurb"] = (
             f"In Discord → Settings → Voice & Video, set Input Device to “{info['discord_input']}”. "
@@ -313,7 +398,7 @@ def status() -> dict:
 
 def job_public() -> dict:
     with _lock:
-        return {k: _job[k] for k in ("step", "message", "error", "progress", "detected", "reboot_likely", "selected")}
+        return {k: _job[k] for k in ("step", "message", "error", "progress", "detected", "reboot_likely", "selected", "mic")}
 
 
 def _set_job(**kw):
@@ -329,7 +414,7 @@ def start_install() -> dict:
             return {"started": False, "job": job_public(), "detail": "An install or check is already running."}
         _busy = True
     _set_job(step="starting", message="Starting…", error=None, progress=None,
-             detected=False, reboot_likely=False, selected=None)
+             detected=False, reboot_likely=False, selected=None, mic=None)
     threading.Thread(target=_run_install, daemon=True).start()
     return {"started": True, "job": job_public()}
 
@@ -339,6 +424,8 @@ def _auto_select(prefer: str):
         return None
     devs = _h().devices()
     d = _match(devs, prefer)
+    if not d and prefer == "cable input":
+        d = _strict_cable_render(devs)
     if not d:
         rec = None
         # fall back to router's recommender if the exact name is not in our list yet
@@ -369,48 +456,108 @@ def _run_install():
         _busy = False
 
 
-def _install_windows():
-    work = Path(tempfile.mkdtemp(prefix="vcs-vbcable-"))
+def _live_running() -> bool:
     try:
-        _set_job(step="downloading", message="Downloading the official VB-Audio Cable driver…", progress=0)
+        return bool(_live_probe and _live_probe())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _windows_mic_text(mic_res) -> str:
+    """The sentence(s) about the Discord microphone for the final message."""
+    out_name = discord_input_for("windows")
+    if _mic is not None and not _mic.enabled():
+        return (f"The automatic default-microphone switch is off in Settings, so in Discord → Settings → Voice & Video "
+                f"set Input Device to “{out_name}”.")
+    base = ("Discord will hear the converted voice while Live is running: this app makes “CABLE Output” the Windows default "
+            "microphone when Live starts and puts your own microphone back when Live stops or the app closes. "
+            "That works because Discord’s Input Device is “Default” out of the box. "
+            f"If your Discord is pinned to a specific microphone, choose “Default” (or “{out_name}”) once in Discord → Settings → Voice & Video.")
+    if mic_res and mic_res.get("ok") is False:
+        base += " (Could not switch the Windows default right now: " + (mic_res.get("message") or "")[:160] + ")"
+    return base
+
+
+def _install_windows():
+    work = None
+    try:
+        _set_job(step="checking", message="Checking whether VB-Audio Cable is already installed…", progress=2)
+        _h().refresh_devices()
+        if detect_virtual(strict=True)["detected"]:
+            _set_job(step="detecting", message="VB-Audio Cable is already installed. Nothing to download.", progress=85)
+            _finish_windows(already=True)
+            return
+        work = Path(tempfile.mkdtemp(prefix="vcs-vbcable-"))
+        _set_job(step="downloading", message="Downloading the official VB-Audio Cable driver…", progress=3)
         zpath = work / "VBCABLE_Driver_Pack.zip"
+
         def cb(pct):
-            _set_job(progress=pct)
+            _set_job(progress=3 + int(pct * 0.37), message=f"Downloading the official VB-Audio Cable driver… {pct}%")
         _h().download(VB_CABLE_ZIP, zpath, cb)
-        _set_job(step="extracting", message="Extracting the official driver pack…", progress=100)
+        _set_job(step="extracting", message="Extracting the official driver pack…", progress=42)
         extracted = work / "pack"
         _h().extract(zpath, extracted)
         exe = find_setup_exe(extracted, is_64bit=_h().is_64bit())
-        _set_job(step="launching",
-                 message="Opening the official installer. Approve the Windows security (UAC) prompt, then finish the VB-Audio setup. The driver is not installed silently.",
-                 progress=None)
-        _h().launch_elevated(exe)
-        _set_job(step="detecting", message="Installer finished. Checking for CABLE Input…")
-        # give the OS a moment to register the device
-        time.sleep(1.5)
-        det = detect_virtual()
-        if det["detected"] and det["device"] and "cable" in (det["detected_name"] or "").lower():
-            selected = _auto_select("cable input")
-            name = (selected or det["device"])["name"]
-            _set_job(step="done", detected=True, reboot_likely=False, selected=name,
-                     message=(
-                         f"VB-Audio Cable is installed and “{name}” is selected as this app’s virtual mic output. "
-                         f"In Discord, set Input Device to “{discord_input_for('windows')}”. "
-                         "VB-Audio Cable is donationware — please consider supporting the author at "
-                         + VB_CABLE_PAGE + ". If Discord does not list the device yet, reboot and try again."
-                     ))
-            return
-        # Installer ran, but we cannot confirm the device — do not fake success
-        _set_job(step="need_reboot", detected=False, reboot_likely=True, selected=None,
-                 message=(
-                     "The official installer finished, but this app cannot confirm that “CABLE Input” is available yet. "
-                     "A reboot is often required before Windows lists the new device. After you reboot, open this app again; "
-                     "it will auto-select CABLE Input when it appears. "
-                     f"In Discord, set Input Device to “{discord_input_for('windows')}”. "
-                     "VB-Audio Cable is donationware: " + VB_CABLE_PAGE + "."
-                 ))
+        _set_job(step="verifying", message="Checking the installer’s digital signature (VB-Audio)…", progress=50)
+        good, detail = _h().verify_signature(exe)
+        if not good:
+            raise RuntimeError("The downloaded installer is not signed by VB-Audio (" + detail + "). Nothing was installed.")
+        _set_job(step="installing", progress=55,
+                 message="Installing the audio driver. Windows will show ONE security prompt: click Yes. "
+                         "(If Windows then asks “Install this device software?”, choose Install.) Please wait…")
+        rc = _h().launch_elevated(exe, SILENT_ARGS)
+        _finish_windows(already=False, installer_rc=rc)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _cable_ready():
+    """(render_found, capture_found) after a device-list refresh."""
+    _h().refresh_devices()
+    render = detect_virtual(strict=True)
+    capture = True
+    if _mic is not None and _mic.available():
+        try:
+            capture = _mic._find_target() is not None
+        except Exception:  # noqa: BLE001
+            capture = False
+    return render, capture
+
+
+def _finish_windows(already: bool, installer_rc=None):
+    _set_job(step="detecting", message="Waiting for the CABLE audio devices to appear…", progress=85)
+    render, capture = {"detected": False}, False
+    for n in range(POLL_TRIES):
+        render, capture = _cable_ready()
+        if render["detected"] and capture:
+            break
+        if n < POLL_TRIES - 1:
+            _set_job(progress=85 + min(7, n // 2), message="Waiting for the CABLE audio devices to appear…")
+            _h().sleep(POLL_SECONDS)
+    if not render["detected"]:
+        _set_job(step="need_reboot", detected=False, reboot_likely=True, selected=None, progress=None,
+                 message=(
+                     "The installer finished, but Windows has not listed “CABLE Input” yet after waiting about 30 seconds. "
+                     "A restart is needed for Windows to finish adding the audio device. Please restart your PC, then open this app "
+                     "again and click the button once more — it will pick up where it left off. "
+                     + (f"(The installer reported exit code {installer_rc}.) " if installer_rc not in (0, None) else "")
+                     + "VB-Audio Cable is donationware: " + VB_CABLE_PAGE + "."
+                 ))
+        return
+    _set_job(step="configuring", message="Setting up this app’s audio…", progress=94)
+    selected = _auto_select("cable input")
+    name = (selected or render["device"])["name"]
+    mic_res = None
+    if _mic is not None and _mic.enabled() and _live_running():
+        mic_res = _mic.apply()          # Live is already running: switch the default right away
+    _set_job(step="done", detected=True, reboot_likely=False, selected=name, progress=100, mic=mic_res,
+             message=(
+                 ("VB-Audio Cable was already installed. " if already else "VB-Audio Cable is installed. ")
+                 + f"This app’s virtual-mic output is now “{name}”. "
+                 + _windows_mic_text(mic_res)
+                 + " VB-Audio Cable is donationware — please consider supporting the author at " + VB_CABLE_PAGE + "."
+             ))
 
 
 def _install_macos():

@@ -120,16 +120,24 @@ class SoundDeviceSink(Sink):
     def __init__(self, role, device_id, label):
         self.stream = None
         self._dev_sr = None
+        self._counted = False
         super().__init__(role, device_id, label)
 
     def _open(self):
+        global _SD_OPEN
         import sounddevice as sd
-        idx = int(self.device_id.split(":", 1)[1])
-        info = sd.query_devices(idx)
-        self._dev_sr = int(info["default_samplerate"])
-        self._ch = 2 if info["max_output_channels"] >= 2 else 1
-        self.stream = sd.OutputStream(device=idx, samplerate=self._dev_sr, channels=self._ch, dtype="float32")
-        self.stream.start()
+        with _SD_LOCK:
+            # 1.4.5: re-scan first (Windows reorders devices when the default changes), then turn the stable
+            # identity into a PortAudio index. Never trust an index remembered from an earlier scan.
+            _sd_refresh(force=True)
+            idx = resolve_sd_index(self.device_id)
+            info = sd.query_devices(idx)
+            self._dev_sr = int(info["default_samplerate"])
+            self._ch = 2 if info["max_output_channels"] >= 2 else 1
+            self.stream = sd.OutputStream(device=idx, samplerate=self._dev_sr, channels=self._ch, dtype="float32")
+            self.stream.start()
+            _SD_OPEN += 1
+            self._counted = True
 
     def write(self, pcm16, sr, vol):
         if self.stream is None:
@@ -142,12 +150,18 @@ class SoundDeviceSink(Sink):
         self.stream.write(np.ascontiguousarray(x))
 
     def close(self):
+        global _SD_OPEN
         super().close()
         try:
             if self.stream:
                 self.stream.stop(); self.stream.close()
         except Exception:  # noqa: BLE001
             pass
+        with _SD_LOCK:
+            if self._counted:
+                self._counted = False
+                _SD_OPEN = max(0, _SD_OPEN - 1)
+        self.stream = None
 
 
 class MockSink(Sink):
@@ -198,32 +212,132 @@ def _pulse_devices():
              "default": d["name"] == default} for d in devs]
 
 
-def _sd_devices():
+# 1.4.5: output devices are remembered by a STABLE identity, never by PortAudio index. On Windows the index order
+# shifts whenever the default device changes (or a driver is added), so "sd:8" could silently become another device.
+# The id is "sdn:" + the device's full name; MME cuts names at 31 characters, so the full WASAPI name of the same
+# device is used when there is one. The index is looked up again every time a stream is opened.
+_SD_LOCK = threading.RLock()
+_SD_OPEN = 0            # streams currently open: PortAudio cannot be re-scanned while any of them is running
+_SD_LAST = 0.0
+
+
+def _sd_refresh(force: bool = False) -> bool:
+    """Re-scan the devices (sd._terminate/_initialize). Skipped while a stream is open; throttled unless forced."""
+    global _SD_LAST
+    import sounddevice as sd
+    with _SD_LOCK:
+        if _SD_OPEN > 0:
+            return False
+        if not force and time.monotonic() - _SD_LAST < 2.0:
+            return False
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:  # noqa: BLE001
+            return False
+        _SD_LAST = time.monotonic()
+        return True
+
+
+def _sd_outputs() -> list[dict]:
     import sounddevice as sd
     devs = sd.query_devices()
+    try:
+        hostapis = sd.query_hostapis()
+    except Exception:  # noqa: BLE001
+        hostapis = []
+
+    def is_wasapi(d):
+        try:
+            return "wasapi" in hostapis[d["hostapi"]]["name"].lower()
+        except Exception:  # noqa: BLE001
+            return False
     try:
         host = devs[sd.default.device[1]]["hostapi"]
     except Exception:  # noqa: BLE001
         host = None
-    out = []
+    full_names = [d["name"] for d in devs if d["max_output_channels"] >= 1 and is_wasapi(d)]
     default_out = sd.default.device[1]
+    out, seen = [], {}
     for i, d in enumerate(devs):
         if d["max_output_channels"] < 1 or (host is not None and d["hostapi"] != host):
             continue
-        out.append({"id": f"sd:{i}", "name": d["name"], "raw": d["name"], "default": i == default_out})
+        name = d["name"]
+        if not is_wasapi(d) and len(name) >= 30:      # MME truncates at 31 characters
+            cands = sorted({f for f in full_names if f.startswith(name) and f != name})
+            if len(cands) == 1:
+                name = cands[0]
+        n = seen[name] = seen.get(name, 0) + 1
+        key = name if n == 1 else f"{name} #{n}"       # two identical names: keep them apart in list order
+        out.append({"id": "sdn:" + key, "name": name, "raw": name, "default": i == default_out, "index": i})
     return out
+
+
+def _sd_devices():
+    _sd_refresh()          # throttled; never while a stream is open
+    return _sd_outputs()
+
+
+def resolve_sd_index(device_id: str) -> int:
+    """Current PortAudio index of a remembered output device. Raises if it is not connected."""
+    outs = _sd_outputs()
+    for d in outs:
+        if d["id"] == device_id:
+            return d["index"]
+    if device_id.startswith("sdn:"):
+        key = device_id[4:]
+        near = [d for d in outs if d["name"].startswith(key) or key.startswith(d["name"])]
+        if len(near) == 1:
+            return near[0]["index"]
+        raise RuntimeError(f"The output device “{key}” is not connected right now.")
+    m = re.fullmatch(r"sd:(\d+)", device_id)       # legacy numbered id that was never migrated
+    if m:
+        return int(m.group(1))
+    raise RuntimeError(f"Unknown output device {device_id!r}")
+
+
+# 1.4.5: the self-monitor must never play into a virtual cable (it would loop the voice back into the cable, and on a
+# PC where the cable is the Windows default output it used to). "Auto" picks the best REAL output: a USB headset or
+# other external device first, a plain headphone/speaker jack next, digital / HDMI / monitor outputs last.
+_EXTERNAL_RE = re.compile(r"usb|headset|razer|logitech|steelseries|corsair|hyperx|jabra|plantronics|arctis|airpods|bluetooth|wireless|dac\b|focusrite|scarlett", re.I)
+_JACK_RE = re.compile(r"headphone|headset|speaker|realtek|high definition audio", re.I)
+_DIGITAL_RE = re.compile(r"s/pdif|spdif|digital|hdmi|displayport|nvidia|display|optical|monitor", re.I)
+
+
+def monitor_score(d: dict) -> int:
+    name = (d.get("name") or "") + " " + (d.get("raw") or "")
+    score = 20
+    if _DIGITAL_RE.search(name):
+        score = 5
+    elif _EXTERNAL_RE.search(name):
+        score = 100
+    elif re.search(r"headphone", name, re.I):
+        score = 60
+    elif _JACK_RE.search(name):
+        score = 40
+    return score + (1 if d.get("default") else 0)
+
+
+def pick_monitor(devs):
+    """Best real (non-virtual) output device, or None when only virtual ones exist."""
+    real = [d for d in devs if not d.get("virtual")]
+    return max(real, key=monitor_score) if real else None
 
 
 class Router:
     def __init__(self, config_path=None):
         self.backend = _backend_name()
         self.config_path = config_path
-        self.cfg = {"monitor_enabled": True, "monitor_device": "browser", "monitor_volume": 0.8, "virtual_device": ""}
+        self.cfg = {"monitor_enabled": True, "monitor_device": "auto", "monitor_volume": 0.8, "virtual_device": "",
+                    "monitor_chosen": False}
         if config_path and os.path.exists(config_path):
             try:
                 self.cfg.update(json.load(open(config_path)))
             except Exception:  # noqa: BLE001
                 pass
+        if self.cfg.get("monitor_device") in ("", "browser") and not self.cfg.get("monitor_chosen"):
+            self.cfg["monitor_device"] = "auto"   # the old default "browser" played on the Windows default output (maybe a cable)
+        self._mon = None
         self.sinks: dict = {}
         self.mock_devices = None
         self.lock = threading.Lock()
@@ -245,15 +359,71 @@ class Router:
             devs = []
         for d in devs:
             d["virtual"] = bool(VIRTUAL_RE.search(d["name"] + " " + d.get("raw", "")))
+        if self.backend == "sounddevice" and any(self._LEGACY.fullmatch(self.cfg.get(k) or "") for k in ("monitor_device", "virtual_device")):
+            self._migrate_legacy_ids(devs)
         return devs
+
+    def refresh_devices(self):
+        """Re-scan the sound devices (PortAudio only lists devices that existed when it started, so a
+        just-installed driver is invisible until it is restarted). Open sinks are closed first and reopen on demand.
+        Devices are remembered by name, so nothing needs re-mapping afterwards."""
+        if self.backend != "sounddevice":
+            return
+        with self.lock:
+            self._mon = None
+            for role in list(self.sinks):
+                try:
+                    self.sinks.pop(role).close()
+                except Exception:  # noqa: BLE001
+                    pass
+            _sd_refresh(force=True)
+
+    _LEGACY = re.compile(r"sd:\d+")
+
+    def _migrate_legacy_ids(self, devs):
+        """Old configs stored 'sd:N' indexes, which are not trustworthy (the order shifts). The monitor goes back to Auto;
+        the virtual-mic output keeps the device only if the number still points at a virtual cable."""
+        changed = False
+        for k in ("monitor_device", "virtual_device"):
+            v = self.cfg.get(k) or ""
+            if not self._LEGACY.fullmatch(v):
+                continue
+            changed = True
+            if k == "monitor_device":
+                self.cfg[k], self.cfg["monitor_chosen"] = "auto", False
+            else:
+                d = next((x for x in devs if x.get("index") == int(v[3:])), None)
+                self.cfg[k] = d["id"] if d and d.get("virtual") else ""
+                if not self.cfg[k]:
+                    self._autodetected = False       # let the recommender pick the cable again
+        if changed:
+            self._mon = None
+            self._save()
+
+    def _save(self):
+        if self.config_path:
+            try:
+                json.dump(self.cfg, open(self.config_path, "w"))
+            except OSError:
+                pass
 
     def _recommend(self, devs):
         virt = [d for d in devs if d["virtual"]]
-        for pat in ("cable input", "blackhole", "voice_clone_mic", "voicemeeter input"):
+        for pat in ("cable input",):
             for d in virt:
                 if pat in (d["name"] + d["raw"]).lower():
                     return d["id"]
-        return virt[0]["id"] if virt else ""
+        # 1.4.5: a renamed VB-Cable input ("Speakers (VB-Audio Virtual Cable)") beats the separate 16-channel cable
+        for d in virt:
+            low = (d["name"] + d["raw"]).lower()
+            if "virtual cable" in low and "16 ch" not in low:
+                return d["id"]
+        for pat in ("blackhole", "voice_clone_mic", "voicemeeter input"):
+            for d in virt:
+                if pat in (d["name"] + d["raw"]).lower():
+                    return d["id"]
+        plain = [d for d in virt if "16 ch" not in (d["name"] + d["raw"]).lower()]
+        return (plain or virt)[0]["id"] if virt else ""
 
     def status(self):
         devs = self.devices()
@@ -274,7 +444,17 @@ class Router:
                 hint = "In Discord set Input Device to 'Voice_Clone_Mic' (monitor / remapped source)."
             else:
                 hint = "In Discord select the matching input side of this virtual device as your microphone."
-        mon = by_id.get(self.cfg.get("monitor_device"))
+        mdev = self.cfg.get("monitor_device")
+        mon = by_id.get(mdev)
+        if mdev in ("", "auto"):
+            mon = pick_monitor(devs)
+        elif mon and mon.get("virtual"):
+            mon = pick_monitor(devs)
+        default_out = next((d for d in devs if d.get("default")), None)
+        warn = ""
+        if mdev == "browser" and default_out and default_out.get("virtual"):
+            warn = ("The browser plays on the Windows default output, which is a virtual cable (" + default_out["name"] +
+                    "). Pick your real speakers or headset instead.")
         return {
             "backend": self.backend,
             "available": self.backend != "none",
@@ -283,8 +463,11 @@ class Router:
             "virtual_ready": bool(v),
             "virtual_status": (f"Virtual mic: {v['name']} - ready" if v else "Virtual mic: not found, see setup"),
             "virtual_hint": hint,
-            "monitor_status": ("Monitor: this browser's output" if self.cfg.get("monitor_device") == "browser"
-                               else f"Monitor: {mon['name']}" if mon else "Monitor: device not found"),
+            "monitor_status": ("Monitor: this browser's output" if mdev == "browser"
+                               else (f"Monitor: {mon['name']}" + (" (auto)" if mdev in ("", "auto") else "")) if mon
+                               else "Monitor: no real speakers or headset found" if mdev in ("", "auto") else "Monitor: device not found"),
+            "monitor_resolved": (mon or {}).get("id"),
+            "monitor_warning": warn,
             "recommended_virtual": self._recommend(devs),
             "stats": {r: {"chunks": s.stats["chunks"], "errors": s.stats["errors"], "last_error": s.stats["last_error"]}
                       for r, s in self.sinks.items()},
@@ -295,6 +478,17 @@ class Router:
             for k in ("monitor_enabled", "monitor_device", "monitor_volume", "virtual_device"):
                 if k in kw and kw[k] is not None:
                     self.cfg[k] = kw[k]
+            md = self.cfg.get("monitor_device")
+            if md in ("", "auto"):
+                self.cfg["monitor_device"] = "auto"
+            elif "monitor_device" in kw and kw["monitor_device"] is not None:
+                self.cfg["monitor_chosen"] = True
+                if md != "browser":
+                    chosen = next((d for d in self.devices() if d["id"] == md), None)
+                    if chosen and chosen.get("virtual"):
+                        self.cfg["monitor_device"] = "auto"      # never monitor into a virtual cable
+                        self.cfg["monitor_chosen"] = False
+            self._mon = None
             self.cfg["monitor_volume"] = float(min(1.0, max(0.0, self.cfg["monitor_volume"])))
             for role in list(self.sinks):
                 want = self._wanted(role)
@@ -308,9 +502,19 @@ class Router:
 
     def _wanted(self, role):
         if role == "monitor":
-            if not self.cfg["monitor_enabled"] or self.cfg["monitor_device"] in ("", "browser"):
+            if not self.cfg["monitor_enabled"] or self.cfg["monitor_device"] == "browser":
                 return None
-            return self.cfg["monitor_device"]
+            if self._mon is None:
+                md = self.cfg["monitor_device"]
+                devs = self.devices()
+                if md in ("", "auto"):
+                    pick = pick_monitor(devs)
+                    self._mon = pick["id"] if pick else ""
+                else:
+                    d = next((x for x in devs if x["id"] == md), None)
+                    pick = pick_monitor(devs) if d and d.get("virtual") else None   # never monitor into a virtual cable
+                    self._mon = pick["id"] if pick else ("" if d and d.get("virtual") else md)
+            return self._mon or None
         return self.cfg.get("virtual_device") or None
 
     def _sink(self, role):
@@ -323,7 +527,7 @@ class Router:
         if s:
             s.close()
         kind = dev.split(":", 1)[0]
-        cls = {"pa": PulseSink, "sd": SoundDeviceSink, "mock": MockSink}.get(kind)
+        cls = {"pa": PulseSink, "sd": SoundDeviceSink, "sdn": SoundDeviceSink, "mock": MockSink}.get(kind)
         if cls is None:
             return None
         s = cls(role, dev, dev)

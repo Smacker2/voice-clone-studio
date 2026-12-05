@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="favicon.png" sizes="64x64">
 <link rel="icon" type="image/x-icon" href="favicon.ico">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1.4.4">
+<link rel="stylesheet" href="style.css?v=1.4.5">
 <script>try{var t=localStorage.getItem("pvTheme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 </head>
 <body>
@@ -68,6 +68,9 @@
         <p class="small" id="hkStatus"></p>
         <label class="ex-opt"><input type="checkbox" id="hkEnabled" checked> Global hotkey (works while the app is minimized or in the background)</label>
         <label class="ex-opt"><input type="checkbox" id="hkBeep" checked> Short beep when the effect switches</label>
+        <h3 style="margin-top:18px">Discord microphone</h3>
+        <label class="ex-opt"><input type="checkbox" id="dmEnabled" checked> Let Discord hear the live voice automatically (while Live runs, the virtual mic is made the Windows default microphone; your own microphone is put back when Live stops or the app closes)</label>
+        <p class="muted small" id="dmNote">Discord follows the Windows default when its Input Device is set to “Default”, which is Discord’s own default. If your Discord is pinned to a specific microphone, choose “Default” once in Discord → Settings → Voice &amp; Video. Discord’s files are never changed.</p>
       </section>
       <section class="sm-sec" data-sec="performance" hidden>
         <h3>Performance</h3>
@@ -411,6 +414,7 @@
         <div><span class="muted">Convert time</span><b id="latConv">—</b></div>
         <div><span class="muted">Phrases</span><b id="phraseCount">0</b></div>
       </div>
+      <p class="muted small" id="liveDiscordNote" hidden></p>
       <div class="note error" id="liveError" hidden></div>
       <ul class="phrases" id="phraseLog"></ul>
       <div class="voice-controls" id="voiceControls">
@@ -513,14 +517,16 @@
     <section class="card" id="discordCard">
       <div class="card-head">
         <span class="num">💬</span>
-        <div><h2>Discord audio plugin</h2><p>A virtual microphone so Discord can hear the converted voice. This app downloads only from the official vendor and never installs a driver silently.</p></div>
+        <div><h2>Discord audio plugin</h2><p>A virtual microphone so Discord can hear the converted voice. One click sets everything up: it downloads only from the official vendor, checks the installer’s signature, installs the driver (Windows asks for one approval) and connects this app to it.</p></div>
       </div>
       <p class="vstatus" id="pluginDetect">Virtual mic: checking…</p>
       <p class="muted" id="pluginNote"></p>
       <div class="row" style="gap:10px;flex-wrap:wrap;margin:10px 0 14px">
-        <button class="btn primary" id="pluginBtn">Install Discord audio plugin</button>
+        <button class="btn primary" id="pluginBtn">Set up Discord audio (one click)</button>
         <button class="btn ghost" id="pluginRefresh">Refresh detection</button>
       </div>
+      <div class="progress det" id="pluginBarWrap" hidden><div class="bar" id="pluginBar" style="width:0"></div></div>
+      <p class="muted small" id="pluginPct" hidden></p>
       <ol class="steps" id="pluginSteps" hidden></ol>
       <div class="note error" id="pluginError" hidden></div>
       <div class="note info" id="discordBlurb"></div>
@@ -529,7 +535,7 @@
     <section class="card">
       <div class="card-head">
         <span class="num">🔊</span>
-        <div><h2>Outputs</h2><p>The same converted audio goes to your headphones (monitor) and to a virtual microphone at the same time.</p></div>
+        <div><h2>Outputs</h2><p>The same converted audio goes to your headphones (monitor) and to a virtual microphone at the same time. The app listens to your real microphone only, and never plays the monitor into the virtual cable.</p></div>
       </div>
       <div class="out-grid">
         <div class="out-block">
@@ -541,6 +547,12 @@
           <label class="lbl" for="monVol">Monitor volume <span id="monVolVal">80%</span></label>
           <input type="range" id="monVol" min="0" max="100" value="80">
           <p class="muted" id="monStatus"></p>
+        </div>
+        <div class="out-block">
+          <div class="row between"><b>Your microphone (input)</b></div>
+          <label class="lbl" for="micDevice">Microphone the app listens to</label>
+          <select id="micDevice"></select>
+          <p class="muted" id="micHint"></p>
         </div>
         <div class="out-block">
           <div class="row between"><b>Virtual microphone (for Discord)</b></div>
@@ -697,6 +709,7 @@
     <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0, downloaded on first use). Only clone voices you have permission to use.</p>
   </footer>
 </main>
-<script src="app.js?v=1.4.4"></script>
+<script src="micpick.js?v=1.4.5"></script>
+<script src="app.js?v=1.4.5"></script>
 </body>
 </html>
