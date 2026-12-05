@@ -6,6 +6,7 @@ A .pvoice file is a zip:
   voice/meta.json                    the voice's name, source and settings (no machine paths)
   voice/ref.wav                      the voice sample (raw)
   voice/ref_prepared.wav (+ .json)   the prepared reference the engine uses (rebuilt automatically if stale)
+  voice/avatar.jpg|png|webp          the voice's picture (1.4.6, optional; older files simply have none)
   model/model.pth, model/model.json  the fine-tuned Seed-VC model (only when the voice is trained)
   library/items.json                 the voice's Library records (paths relative to library/)
   library/<item id>.wav              its stored sources and training clips
@@ -44,6 +45,7 @@ MAX_MANIFEST_BYTES = 4 * 1024 ** 2
 MAX_RATIO = 200                            # zip bomb guard: unpacked / packed for any member above 1 MB
 TOP_DIRS = ("voice", "model", "library", "training")
 VOICE_FILES = ("meta.json", "ref.wav", "ref_prepared.wav", "ref_prepared.json")
+AVATAR_FILES = ("avatar.jpg", "avatar.png", "avatar.webp")   # 1.4.6 voice picture (at most one)
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
 LIB_ID_RE = re.compile(r"^[0-9a-z]{6,16}$")
 SAFE_PART = re.compile(r"^[A-Za-z0-9 _.()\-]{1,120}$")
@@ -147,6 +149,11 @@ def collect(data: Path, vid: str, library=None, include_model: bool = True, incl
         p = vdir / f
         if p.is_file():
             out.append((f"voice/{f}", p))
+    for f in AVATAR_FILES:
+        p = vdir / f
+        if p.is_file():
+            out.append((f"voice/{f}", p))
+            break
     if include_model:
         mdir = data / "models" / "finetuned" / vid
         if (mdir / "model.pth").is_file() and (mdir / "model.json").is_file():
@@ -501,6 +508,14 @@ def import_voice(path: Path, data: Path, library=None, existing: list[dict] | No
             if (stage / "voice" / f).is_file():
                 shutil.move(str(stage / "voice" / f), str(vdir / f))
         _refresh_prepared_cache(vdir)
+        # 1.4.6 picture: only a real JPEG/PNG/WebP under its own name is taken; anything else is ignored
+        meta.pop("avatar", None)
+        for f in AVATAR_FILES:
+            src = stage / "voice" / f
+            if src.is_file() and _avatar_ok(src):
+                shutil.move(str(src), str(vdir / f))
+                meta["avatar"] = {"file": f, "updated": int(time.time() * 1000)}
+                break
         mdir_src = stage / "model"
         trained = False
         if (mdir_src / "model.pth").is_file() and (mdir_src / "model.json").is_file():
@@ -551,6 +566,14 @@ def import_voice(path: Path, data: Path, library=None, existing: list[dict] | No
                 "manifest": public_manifest(man)}
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _avatar_ok(p: Path) -> bool:
+    try:
+        import avatar
+        return avatar.valid_file(p)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _refresh_prepared_cache(vdir: Path) -> None:

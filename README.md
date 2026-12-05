@@ -315,6 +315,38 @@ forces a backend.
 * Speak in the style you want to hear (calm → calm). Re-record if the first clone sounds off; results vary by voice.
 
 
+## New in 1.4.6
+
+### Streaming live mode (default)
+Live now converts your voice in short blocks **while you talk**, instead of waiting for each pause. It follows
+Seed-VC's own real-time GUI: every block is converted with about 2.5 s of left context, a few diffusion steps and
+the voice reference cached once per session, and blocks are joined with SOLA + a 40 ms crossfade, so there are
+no clicks. Output goes through the same monitor / virtual-mic routing, with a small jitter buffer per device.
+
+| Latency preset | Block | Steps | GPU time per block (RTX 2070 Super) | Real-time factor | Delay, end to end (approx.) |
+|---|---|---|---|---|---|
+| Low | 240 ms | 3 | ~200 ms | ~0.85 | ~0.65 s |
+| Balanced (default) | 300 ms | 4 | ~235 ms | ~0.8 | ~0.75 s |
+| Smooth | 500 ms | 8 | ~365 ms (measured) | ~0.73 | ~1.1 s |
+
+Settings → Live: **Mode** (Streaming / Phrase) and **Latency** (Low / Balanced / Smooth). The Live panel shows
+the estimated delay, the real-time factor and whether the GPU is keeping up. If it falls behind for a few seconds
+Live steps down a preset by itself (and at Smooth suggests Phrase mode). Streaming needs Seed-VC on an NVIDIA GPU;
+otherwise Live uses Phrase mode, as before. Streaming uses about 1.5 GB of VRAM.
+
+Trade-offs: streaming sounds a little rougher than Phrase mode (fewer diffusion steps, less context), while the
+voice match is about the same. Phrase mode is still there and unchanged.
+
+### Virtual mic loudness (Discord)
+Audio going to the virtual cable (never your monitor) is loudness-normalised to about −16 LUFS and limited to
+−1 dBFS peaks, with a **Mic boost** slider; the cable is written at its native rate on every channel (the
+16-channel CABLE In too). An optional, very quiet comfort-noise floor is off by default. Tip: in Discord turn off
+Krisp, Echo Cancellation and Automatic Gain Control, and set input sensitivity by hand or use Push to Talk.
+
+### Voice pictures
+Each voice can have a picture (JPEG, PNG or WebP, up to 10 MB; stored as a 512 px square). It shows in the voice
+list, the active-voice chip and the Library, and travels inside .pvoice exports (older files still import).
+
 ## New in 1.4.3
 
 ### Settings menu

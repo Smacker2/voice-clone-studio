@@ -10,6 +10,13 @@ to it over stdin/stdout with one JSON object per line:
   -> {"id": 2, "cmd": "ping"}            <- {"id": 2, "ok": true, ...}
   -> {"id": 3, "cmd": "shutdown"}
 
+Streaming live mode (1.4.6), modelled on Seed-VC's real-time-gui.py:
+  -> {"cmd": "stream_start", "target": "ref.wav", "max_ref_s": 4, "checkpoint": null}   reference cached once
+  -> {"cmd": "stream_infer", "pcm16": <base64 int16 16 kHz window>, "skip_head": 125, "skip_tail": 1,
+      "return_length": 18, "ce_dit_frames": 100, "diffusion_steps": 4, "cfg_rate": 0.0, "semitones": 0}
+  <- {"ok": true, "sr": 22050, "pcm16": <base64 int16, return_length * sr / 50 samples>, "infer_s": 0.23}
+  -> {"cmd": "stream_stop"}
+
 On start it prints {"event": "ready", ...} or {"event": "fatal", "error": ...}.
 Everything else (library prints, warnings) goes to stderr, which the app saves
 to data/engines/seed-vc-worker.log.
@@ -478,6 +485,102 @@ class SeedVC:
         return res
 
 
+    # ---------------------------------------------------------------- streaming (1.4.6)
+    VOC_PAD_FRAMES = 24   # ~0.28 s of mel context in front of the returned audio (BigVGAN receptive field)
+    # Modelled on Seed-VC's real-time-gui.py (custom_infer): the app sends a rolling 16 kHz window
+    # (left context + crossfade + SOLA search + block + right context, in 20 ms units) for every block;
+    # the reference prompt / mel / style are computed once per session and reused for every block.
+    def stream_start(self, target: str, max_ref_s: float = 3.0, checkpoint: str | None = None) -> dict:
+        t0 = time.time()
+        ck_err = self.use_checkpoint(checkpoint) if checkpoint is not None or self.ckpt_key is not None else None
+        with self.torch.inference_mode():
+            prompt, mel2, style2 = self.reference(target, max_ref_s)
+        self._stream = {"prompt": prompt, "mel2": mel2, "style2": style2, "target": target,
+                        "max_ref_s": float(max_ref_s)}
+        self._sync()
+        res = {"sr": self.sr, "hop": self.hop, "prompt_frames": int(mel2.size(-1)),
+               "seconds": round(time.time() - t0, 3), "trained": self.ckpt_key is not None, "fp16": self.fp16}
+        if ck_err:
+            res["checkpoint_error"] = ck_err
+        return res
+
+    def stream_infer(self, w16, skip_head: int, skip_tail: int, return_length: int, ce_dit_frames: int = 100,
+                     diffusion_steps: int = 6, cfg_rate: float = 0.7, semitones: float = 0.0) -> tuple:
+        """One block. w16: float32 numpy window at 16 kHz, length 320 * (skip_head + return_length + skip_tail).
+        Returns (float32 numpy audio at self.sr, return_length * sr // 50 samples long; timings dict)."""
+        import numpy as np
+        import torchaudio
+        torch = self.torch
+        st = getattr(self, "_stream", None)
+        if not st:
+            raise RuntimeError("stream_start was not called")
+        skip_tail = max(1, int(skip_tail))
+        tm = {}
+        t0 = time.time()
+        with torch.inference_mode():
+            x = torch.from_numpy(np.ascontiguousarray(w16, dtype=np.float32)).to(self.device).unsqueeze(0)
+            eff = 1.0
+            semitones = max(-12.0, min(12.0, float(semitones or 0.0)))
+            if abs(semitones) >= 0.05:
+                ratio = 2.0 ** (semitones / 12.0)
+                new_freq = max(1000, int(round(10000 / ratio)))
+                eff = 10000.0 / new_freq          # time in the shifted audio = original time / eff
+                x = torchaudio.functional.resample(x, orig_freq=10000, new_freq=new_freq)
+            s_alt = self.semantic(x)
+            drop = int(round(ce_dit_frames / eff))
+            s_alt = s_alt[:, drop:]
+            tlen = int((skip_head + return_length + skip_tail - ce_dit_frames) / 50 * self.sr // self.hop)
+            cond, *_ = self.model.length_regulator(s_alt, ylens=torch.LongTensor([tlen]).to(self.device),
+                                                   n_quantizers=3, f0=None)
+            self._sync()
+            t1 = time.time()
+            tm["features"] = t1 - t0
+            prompt, mel2, style2 = st["prompt"], st["mel2"], st["style2"]
+            cat = torch.cat([prompt, cond], dim=1)
+            with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.fp16):
+                vc = self.model.cfm.inference(cat, torch.LongTensor([cat.size(1)]).to(self.device), mel2, style2,
+                                              None, int(diffusion_steps), inference_cfg_rate=float(cfg_rate))
+                vc = vc[:, :, mel2.size(-1):]
+            self._sync()
+            t2 = time.time()
+            tm["diffusion"] = t2 - t1
+            out_len = int(return_length) * self.sr // 50
+            tail = skip_tail * self.sr // 50
+            # only the end of the mel is heard: vocode what is returned plus a little left context for BigVGAN
+            # (the DiT's 0.5 s context is never output), which saves ~40 % of the vocoder time per block
+            keep = -(-(out_len + tail) // self.hop) + self.VOC_PAD_FRAMES
+            if vc.size(-1) > keep:
+                vc = vc[:, :, -keep:]
+            wave = self.vocode(vc).squeeze()
+            if wave.size(0) < out_len + tail:
+                wave = torch.nn.functional.pad(wave, (out_len + tail - wave.size(0), 0))
+            out = wave[-out_len - tail: -tail].float().cpu().numpy()
+            tm["vocoder"] = time.time() - t2
+        return out.astype(np.float32), {k: round(v, 4) for k, v in tm.items()}
+
+    def stream_stop(self) -> None:
+        self._stream = None
+
+
+def handle_stream(eng, cmd: str, req: dict) -> dict:
+    """Streaming protocol (1.4.6). Audio travels as base64 little-endian int16 ("pcm16")."""
+    import base64
+    import numpy as np
+    if cmd == "stream_start":
+        return eng.stream_start(req["target"], float(req.get("max_ref_s", 3.0)), req.get("checkpoint") or None)
+    if cmd == "stream_stop":
+        eng.stream_stop()
+        return {}
+    w = np.frombuffer(base64.b64decode(req["pcm16"]), dtype="<i2").astype(np.float32) / 32768.0
+    t0 = time.time()
+    out, tm = eng.stream_infer(w, int(req["skip_head"]), int(req["skip_tail"]), int(req["return_length"]),
+                               int(req.get("ce_dit_frames", 100)), int(req.get("diffusion_steps", 6)),
+                               float(req.get("cfg_rate", 0.7)), float(req.get("semitones", 0.0)))
+    pcm = (np.clip(out, -1.0, 1.0) * 32767).astype("<i2")
+    return {"sr": eng.sr, "pcm16": base64.b64encode(pcm.tobytes()).decode("ascii"),
+            "infer_s": round(time.time() - t0, 4), "timings": tm}
+
+
 def main(argv=None) -> int:
     global PROTO
     p = argparse.ArgumentParser()
@@ -547,6 +650,20 @@ def main(argv=None) -> int:
             break
         if cmd == "ping":
             emit({"id": rid, "ok": True, "device": str(eng.device)})
+            continue
+        if cmd in ("stream_start", "stream_infer", "stream_stop"):
+            try:
+                emit({"id": rid, "ok": True, **handle_stream(eng, cmd, req)})
+            except Exception as e:  # noqa: BLE001
+                log(traceback.format_exc())
+                oom = "out of memory" in str(e).lower()
+                emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}", "oom": oom})
+                if oom:
+                    try:
+                        import torch
+                        torch.cuda.empty_cache()
+                    except Exception:  # noqa: BLE001
+                        pass
             continue
         if cmd != "convert":
             emit({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})

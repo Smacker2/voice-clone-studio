@@ -667,10 +667,11 @@ def test_server_and_ui():
     ok("ui: Settings has the Discord microphone toggle", 'id="dmEnabled"' in html and "pinned" in html and "Default" in html)
     ok("ui: progress bar element", 'id="pluginBar"' in html and "pluginBar" in js)
     ok("ui: old 'never installs a driver silently' text is gone", "never installs a driver silently" not in html)
-    ok("ui: assets are versioned for this release", "app.js?v=1.4.5" in html and "style.css?v=1.4.5" in html)
+    _v = (ROOT / "version.txt").read_text(encoding="utf-8").strip()
+    ok("ui: assets are versioned for this release", f"app.js?v={_v}" in html and f"style.css?v={_v}" in html, _v)
     direct = js.count("navigator.mediaDevices.getUserMedia(")
     ok("ui: microphones are opened through openMic (only the helper and its permission probe call getUserMedia directly)", js.count("openMic(") >= 4 and direct <= 3, direct)
-    ok("ui: input-device dropdown in the audio settings", 'id="micDevice"' in html and "micpick.js?v=1.4.5" in html and "loadMicList" in js)
+    ok("ui: input-device dropdown in the audio settings", 'id="micDevice"' in html and f"micpick.js?v={_v}" in html and "loadMicList" in js)
     ok("ui: monitor list never offers virtual devices", "if (!d.virtual) mon.add" in js and '"auto"' in js)
     ok("ui: windows steps list the install and device wait", "Installing the driver" in js and "Waiting for the CABLE devices" in js)
 

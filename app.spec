@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 datas = [("static", "static"), ("assets", "assets"), ("version.txt", "."), ("update_config.json", ".")]
 binaries = []
 hiddenimports = ["updater", "uvicorn.logging", "uvicorn.loops.auto", "uvicorn.protocols.http.auto", "uvicorn.protocols.websockets.auto",
-                 "uvicorn.lifespan.on", "webview.platforms.edgechromium", "webview.platforms.winforms", "tkinter", "audio_out", "discord_plugin", "tts_worker", "model_host", "memory_manager", "library", "train_queue", "windowframe"]
+                 "uvicorn.lifespan.on", "webview.platforms.edgechromium", "webview.platforms.winforms", "tkinter", "audio_out", "discord_plugin", "tts_worker", "model_host", "memory_manager", "library", "train_queue", "windowframe", "live_stream", "loudness", "avatar"]
 for pkg in ("TTS", "trainer", "coqpit", "librosa", "soundfile", "sounddevice", "_sounddevice_data", "yt_dlp",
             "transformers", "tokenizers", "inflect", "typeguard", "num2words", "pysbd", "anyascii", "einops", "webview", "numba", "soxr"):
     try:

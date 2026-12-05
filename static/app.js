@@ -301,9 +301,33 @@
   // ------------------------------------------------------------ catalog
   const SRC_LABEL = { audio: "Audio", video: "Video", youtube: "YouTube" };
   let voices = [];
+  // 1.4.6 voice pictures
+  function avatarEl(v, cls) {
+    const d = document.createElement("span"); d.className = "avatar " + (cls || "");
+    if (v && v.avatar_url) { const im = document.createElement("img"); im.src = v.avatar_url; im.alt = ""; im.loading = "lazy"; im.onerror = () => { im.remove(); d.classList.add("ph"); d.textContent = initials(v.name); }; d.appendChild(im); }
+    else { d.classList.add("ph"); d.textContent = initials(v ? v.name : ""); let h = 0; for (const c of (v ? v.name : "")) h = (h * 31 + c.charCodeAt(0)) % 360; d.style.setProperty("--ph-hue", h); }
+    return d;
+  }
+  function initials(name) { const w = String(name || "?").trim().split(/\s+/).filter(Boolean); return ((w[0] || "?")[0] + (w[1] ? w[1][0] : "")).toUpperCase(); }
+  function pickAvatar(v) {
+    const inp = document.createElement("input"); inp.type = "file"; inp.accept = "image/jpeg,image/png,image/webp";
+    inp.onchange = async () => {
+      const f = inp.files && inp.files[0]; if (!f) return;
+      if (f.size > 10 * 1024 * 1024) { alert("That picture is larger than 10 MB. Please pick a smaller one."); return; }
+      const fd = new FormData(); fd.append("file", f);
+      try { await api("/api/voices/" + v.id + "/avatar", { method: "POST", body: fd }); refreshCatalog(); }
+      catch (e) { alert("Couldn't use that picture: " + e.message); }
+    };
+    inp.click();
+  }
+  async function removeAvatar(v) {
+    try { await api("/api/voices/" + v.id + "/avatar", { method: "DELETE" }); refreshCatalog(); } catch (e) { alert(e.message); }
+  }
   function renderActive() {
     document.querySelectorAll("[data-active-voice]").forEach(el => {
-      el.textContent = "Active voice: " + (sample ? sample.name : "none");
+      el.textContent = "";
+      if (sample) el.appendChild(avatarEl(sample, "xs"));
+      el.appendChild(document.createTextNode("Active voice: " + (sample ? sample.name : "none")));
       el.classList.toggle("none", !sample);
     });
     if (sample) setPill($("samplePill"), $("samplePillText"), "ok", "Voice: " + sample.name);
@@ -341,6 +365,8 @@
       const card = document.createElement("div");
       card.className = "vcard" + (sample && sample.id === v.id ? " active" : "");
       const nameRow = document.createElement("div"); nameRow.className = "vname";
+      const av = avatarEl(v, "md"); av.title = v.avatar_url ? "Change picture" : "Add a picture";
+      av.onclick = (e) => { e.stopPropagation(); pickAvatar(v); }; nameRow.appendChild(av);
       const nm = document.createElement("span"); nm.textContent = v.name; nameRow.appendChild(nm);
       if (sample && sample.id === v.id) { const b = document.createElement("span"); b.className = "badge"; b.textContent = "ACTIVE"; nameRow.appendChild(b); }
       const meta = document.createElement("div"); meta.className = "vmeta";
@@ -361,6 +387,8 @@
       mk("🎓 Train this voice", () => openTrain(v));
       mk("📦 Export voice", () => openBundle(v));
       mk("✎ Rename", () => startRename(v, nameRow, nm));
+      mk(v.avatar_url ? "🖼 Change picture" : "🖼 Add picture", () => pickAvatar(v));
+      if (v.avatar_url) mk("Remove picture", () => removeAvatar(v));
       mk("🗑 Delete", () => confirmDelete(v), "danger");
       card.onclick = async () => { if (!(sample && sample.id === v.id)) { await api("/api/voices/" + v.id + "/select", { method: "POST" }); refreshCatalog(); } };
       card.append(nameRow, meta);
@@ -641,7 +669,7 @@
 
   // ------------------------------------------------------------ live voice changer
   let ws = null, liveCtx = null, liveStream = null, node = null, playCtx = null, browserGain = null, nextPlay = 0;
-  let sendBuf = [], lat = [], phrases = 0, running = false, liveEngine = "";
+  let sendBuf = [], lat = [], phrases = 0, running = false, liveEngine = "", packetMs = 100, liveMode = "phrase";
   function liveState(cls, text) { setPill($("liveState"), $("liveStateText"), cls, text); }
   function updateLiveBtn() { $("liveBtn").disabled = !running && !sample; }
   function liveErr(msg) { $("liveError").textContent = msg; $("liveError").hidden = !msg; }
@@ -661,7 +689,7 @@
     running = true; $("liveBtnLabel").textContent = "■ Stop live"; $("liveBtn").classList.remove("primary");
     liveState("loading", "Connecting…"); lat = []; phrases = 0; $("phraseLog").innerHTML = "";
     $("phraseCount").textContent = "0"; $("latReadout").textContent = "Waiting for a phrase…"; $("suggestNote").hidden = true;
-    ["latLast", "latAvg", "latConv"].forEach(i => $(i).textContent = "—");
+    ["latLast", "latAvg", "latConv", "stLat", "stRtf", "stKeep", "stPreset"].forEach(i => $(i).textContent = "—"); streamNote("");
     playCtx = new (window.AudioContext || window.webkitAudioContext)();
     browserGain = playCtx.createGain(); browserGain.connect(playCtx.destination); nextPlay = 0;
     await saveAudio();
@@ -675,7 +703,13 @@
       if (m.type === "status") liveState("loading", m.message.length > 40 ? "Loading model…" : m.message);
       else if (m.type === "error") liveErr(m.message);
       else if (m.type === "notice") engineNotice(m.message);
-      else if (m.type === "ready") { liveEngine = m.engine_label || ""; liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "")); showDiscordMic(m.discord_mic); startMic(); refreshEngine(); }
+      else if (m.type === "ready") { liveEngine = m.engine_label || ""; packetMs = m.packet_ms || 100; setLiveMode(m.live_mode || "phrase", m.stream); liveState("generating", "Live · listening" + (liveEngine ? " · " + liveEngine : "") + (liveMode === "stream" ? " · streaming" : "")); showDiscordMic(m.discord_mic); startMic(); refreshEngine(); }
+      else if (m.type === "stream") showStream(m);
+      else if (m.type === "block") { pending = m; }
+      else if (m.type === "stepdown") { streamNote(m.message); }
+      else if (m.type === "preset") { streamNote(""); if (m.stream) $("stPreset").textContent = m.stream.label; }
+      else if (m.type === "suggest_mode") showModeSuggest(m);
+      else if (m.type === "mode") { packetMs = m.packet_ms || 100; setLiveMode(m.mode, null); streamNote(m.message); }
       else if (m.type === "suggest") showSuggest(m);
       else if (m.type === "level") { $("liveLevel").style.width = Math.round(m.level * 100) + "%"; if (m.bypass) liveState("ready", "Live · effect OFF (clean mic)"); else if (m.speaking) liveState("generating", "Live · hearing you"); else liveState("ready", "Live · listening"); }
       else if (m.type === "fx") { try { renderFx(m); } catch (e) {} }
@@ -700,7 +734,7 @@
     sendBuf = []; let n = 0;
     node.port.onmessage = (e) => {
       sendBuf.push(e.data); n += e.data.length;
-      if (n >= liveCtx.sampleRate * 0.1 && ws && ws.readyState === 1) {          // ~100 ms packets
+      if (n >= liveCtx.sampleRate * packetMs / 1000 && ws && ws.readyState === 1) {   // 100 ms packets (40 ms when streaming)
         const all = new Float32Array(n); let o = 0; for (const b of sendBuf) { all.set(b, o); o += b.length; }
         sendBuf = []; n = 0; ws.send(resample16k(all, liveCtx.sampleRate).buffer);
       }
@@ -715,6 +749,29 @@
     browserGain.gain.value = $("monVol").value / 100;
     nextPlay = Math.max(nextPlay, playCtx.currentTime + 0.05); s.start(nextPlay); nextPlay += ab.duration;
   }
+  // 1.4.6 streaming mode readouts
+  function setLiveMode(mode, geom) {
+    liveMode = mode === "stream" ? "stream" : "phrase";
+    $("streamStats").hidden = liveMode !== "stream"; $("phraseStats").hidden = liveMode === "stream";
+    if (liveMode === "stream") { $("latReadout").textContent = "Streaming" + (geom ? " · " + geom.label + " (" + geom.block_ms + " ms blocks, " + geom.steps + " steps)" : ""); if (geom) $("stPreset").textContent = geom.label; }
+  }
+  function streamNote(msg) { const el = $("streamNote"); if (!el) return; el.textContent = msg || ""; el.hidden = !msg; }
+  function showStream(m) {
+    const g = m.geometry || {};
+    $("stPreset").textContent = (m.label || "—") + (m.preset !== m.chosen ? " (auto)" : "");
+    $("stLat").textContent = m.latency_ms != null ? "≈ " + m.latency_ms + " ms" : (m.speaking ? "measuring…" : "—");
+    $("stRtf").textContent = m.rtf != null ? m.rtf.toFixed(2) + "x" : "—";
+    $("stKeep").textContent = m.keeping_up == null ? "waiting for speech" : (m.keeping_up ? "keeping up" : "falling behind");
+    $("latReadout").textContent = "Streaming · " + (m.label || "") + " · " + (g.block_ms || "?") + " ms blocks · " + (g.steps || "?") + " steps"
+      + (m.dropped ? " · " + m.dropped + " blocks skipped to catch up" : "") + (m.trained ? " · trained model" : "");
+    const o = m.output || {}, und = Object.values(o).reduce((a, x) => a + (x.underruns || 0), 0);
+    $("latStages").textContent = "Each block: " + g.block_ms + " ms of your voice + " + g.context_s + " s of context, " + g.crossfade_ms + " ms crossfade, "
+      + g.jitter_ms + " ms output buffer" + (und ? " · output gaps so far: " + und : "");
+    if (m.pitch) showPitch(m.pitch);
+    if (m.speaking) liveState("generating", "Live · hearing you · streaming");
+  }
+  let modeSuggest = null;
+  function showModeSuggest(m) { modeSuggest = m.mode; $("suggestText").textContent = m.message; $("suggestYes").textContent = "Switch to Phrase mode"; $("suggestNote").hidden = false; suggestQ = null; }
   function showDiscordMic(d) {
     const el = $("liveDiscordNote"); if (!el) return;
     el.textContent = d && d.message ? d.message : ""; el.hidden = !(d && d.message);
@@ -876,6 +933,13 @@
   let suggestQ = null;
   function paintSettings() {
     document.querySelectorAll("#qualitySeg button").forEach(b => b.classList.toggle("on", b.dataset.q === vset.live_quality));
+    const lm = vset.live_mode || "stream";
+    document.querySelectorAll("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.mode === lm));
+    document.querySelectorAll("#presetSeg button").forEach(b => b.classList.toggle("on", b.dataset.p === (vset.stream_preset || "balanced")));
+    $("presetRow").hidden = lm !== "stream"; $("qualityRow").hidden = lm === "stream";
+    if ($("micBoost") && vset.mic_boost_db != null && document.activeElement !== $("micBoost")) { $("micBoost").value = vset.mic_boost_db; $("micBoostVal").textContent = (vset.mic_boost_db > 0 ? "+" : "") + vset.mic_boost_db + " dB"; }
+    if ($("vmNormalize") && document.activeElement !== $("vmNormalize")) $("vmNormalize").checked = vset.vmic_normalize !== false;
+    if ($("comfortNoise") && document.activeElement !== $("comfortNoise")) $("comfortNoise").checked = !!vset.comfort_noise;
     document.querySelectorAll("#pitchSeg button").forEach(b => b.classList.toggle("on", b.dataset.m === vset.pitch_mode));
     $("pitchManualRow").hidden = vset.pitch_mode !== "manual";
     $("pitchSlider").value = vset.pitch_manual; $("pitchSliderVal").textContent = fmtSt(vset.pitch_manual);
@@ -890,6 +954,14 @@
   async function loadSettings() { try { vset = await api("/api/voice-settings"); paintSettings(); } catch (e) { /* keep defaults */ } }
   document.querySelectorAll("#qualitySeg button").forEach(b => b.onclick = () => { $("suggestNote").hidden = true; saveSettings({ live_quality: b.dataset.q }); });
   document.querySelectorAll("#pitchSeg button").forEach(b => b.onclick = () => saveSettings({ pitch_mode: b.dataset.m }));
+  document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => { saveSettings({ live_mode: b.dataset.mode }); if (running) streamNote("Restart Live to switch to " + (b.dataset.mode === "stream" ? "Streaming" : "Phrase") + " mode."); });
+  document.querySelectorAll("#presetSeg button").forEach(b => b.onclick = () => { saveSettings({ stream_preset: b.dataset.p }); if (running && liveMode === "stream" && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "preset", preset: b.dataset.p })); });
+  if ($("micBoost")) {
+    let boostT = null;
+    $("micBoost").oninput = () => { const v = parseFloat($("micBoost").value); $("micBoostVal").textContent = (v > 0 ? "+" : "") + v + " dB"; clearTimeout(boostT); boostT = setTimeout(() => saveSettings({ mic_boost_db: v }), 250); };
+    $("vmNormalize").onchange = () => saveSettings({ vmic_normalize: $("vmNormalize").checked });
+    $("comfortNoise").onchange = () => saveSettings({ comfort_noise: $("comfortNoise").checked });
+  }
   let sliderT = null;
   $("pitchSlider").oninput = () => { const v = parseFloat($("pitchSlider").value); $("pitchSliderVal").textContent = fmtSt(v); clearTimeout(sliderT); sliderT = setTimeout(() => saveSettings({ pitch_manual: v }), 250); };
   $("testQuality").onchange = () => saveSettings({ test_quality: $("testQuality").value });
@@ -912,8 +984,12 @@
     $("vramNote").hidden = !low;
     if (low) $("vramNote").textContent = "Your graphics card is almost out of memory (" + m.vram_free_mb + " MB free of " + m.vram_total_mb + " MB). Windows then moves GPU memory into normal RAM, which makes conversion many times slower. Close games or other apps that use the GPU, or pick a smaller GPU preset.";
   }
-  function showSuggest(m) { suggestQ = m.quality; $("suggestText").textContent = m.message; $("suggestYes").textContent = "Switch to " + m.label; $("suggestNote").hidden = false; }
-  $("suggestYes").onclick = () => { if (suggestQ) saveSettings({ live_quality: suggestQ }); $("suggestNote").hidden = true; };
+  function showSuggest(m) { modeSuggest = null; suggestQ = m.quality; $("suggestText").textContent = m.message; $("suggestYes").textContent = "Switch to " + m.label; $("suggestNote").hidden = false; }
+  $("suggestYes").onclick = async () => {
+    $("suggestNote").hidden = true;
+    if (modeSuggest) { const mode = modeSuggest; modeSuggest = null; await saveSettings({ live_mode: mode }); if (running) { stopLive(); setTimeout(startLive, 300); } return; }
+    if (suggestQ) saveSettings({ live_quality: suggestQ });
+  };
   $("suggestNo").onclick = () => { $("suggestNote").hidden = true; };
   function showPitch(p) {
     if (!p) return;
@@ -1469,13 +1545,14 @@
     $("libFolder").textContent = "Stored in " + j.folder;
     const box = $("libList"); box.innerHTML = "";
     const groups = new Map();
-    j.voices.slice().reverse().forEach(v => groups.set(v.id, { name: v.name, items: [], gone: false }));
+    j.voices.slice().reverse().forEach(v => groups.set(v.id, { name: v.name, items: [], gone: false, voice: v }));
     j.items.forEach(it => { if (!groups.has(it.voice)) groups.set(it.voice, { name: it.voice_name + " (voice deleted)", items: [], gone: true }); groups.get(it.voice).items.push(it); });
     groups.forEach((g, vid) => {
       if (!g.items.length) return;
       const h = document.createElement("div"); h.className = "libgroup";
       const bytes = (u.by_voice[vid] || {}).bytes || 0;
-      h.textContent = g.name + " · " + g.items.length + " item(s) · " + fmtMB(bytes); box.appendChild(h);
+      h.appendChild(avatarEl(g.voice || { name: g.name }, "xs"));
+      h.appendChild(document.createTextNode(g.name + " · " + g.items.length + " item(s) · " + fmtMB(bytes))); box.appendChild(h);
       g.items.forEach(it => box.appendChild(libRow(it, g.gone)));
     });
   }

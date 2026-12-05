@@ -1,10 +1,10 @@
 {
-  "version": "1.4.5",
-  "notes": "1.4.5: one-click Discord audio setup. On Windows the button now downloads, verifies (zip + VB-Audio signature), extracts and silently installs VB-Audio Cable (-i -h) through a single UAC prompt, waits for the devices, selects CABLE Input and, while Live runs, makes CABLE Output the Windows default microphone (restored when Live stops or the app quits; Settings toggle). The app never records from a virtual cable (new microphone picker) and never monitors into one (Auto output). The app also remembers sound devices by name instead of number (fixes audio going to the wrong speakers after Windows changes its default).",
+  "version": "1.4.6",
+  "notes": "Streaming live mode: your voice is converted while you talk (about 0.75 s delay on an RTX 2070 Super), with Low / Balanced / Smooth latency presets, a live delay and keeping-up readout, and automatic step-down. Phrase mode is still available. Discord: the virtual mic is loudness-normalised with a Mic boost slider and written on every cable channel. Voices can now have a picture.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "f33562c1ec2d97f64d1a5950dee7ad98e6672833878d36bfe5541d592149db65"
+      "sha256": "0e6d56fda3b25740f02a08fa1c7933cd7f0d2cdb2addeedfc93c3dbf031b3b76"
     },
     {
       "path": "amd_gpu.py",
@@ -12,7 +12,7 @@
     },
     {
       "path": "app.spec",
-      "sha256": "d57a5b8ec31d3e0e75f3fe986ce1fbbcb7e880dbd07f030615b5a7cdf9d8ba0c"
+      "sha256": "3062e4336fb49fddba4049e3f7daac3067e1ba45cf1b9d9214e7159f4fde64cc"
     },
     {
       "path": "assets/icon-512.png",
@@ -28,7 +28,11 @@
     },
     {
       "path": "audio_out.py",
-      "sha256": "30b77a334d964dc3eea60affdc8d8fa022997ebc00b58b9c2a68767e4dbe4b05"
+      "sha256": "95381a9156c716dc3533f9a8dea207e2560ec651b760db3d5675fe3df94bcadb"
+    },
+    {
+      "path": "avatar.py",
+      "sha256": "1d9d27507850a3ac325a1e5c75ef42f9d3aec5caebeec64c183ae0374cbe0a6c"
     },
     {
       "path": "bugreport.py",
@@ -56,7 +60,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "7ec9582682020ae84255fafe5001c52c5090bb1f1fd67f4c0a164c029b756f39"
+      "sha256": "4d3680db79384b581037ea24db5e0d1f1683ef75966c6bb346a60cb49b0b3f89"
     },
     {
       "path": "launch-hidden.vbs",
@@ -69,6 +73,14 @@
     {
       "path": "library.py",
       "sha256": "fc8f92f2bbf978b342bc08905009dedb05fb88f36db0d110141a6e94b0cd8a0e"
+    },
+    {
+      "path": "live_stream.py",
+      "sha256": "00bc955127f6c2a09b3a27e37dfbbd298513b998b22dd702a14f1e84096b054a"
+    },
+    {
+      "path": "loudness.py",
+      "sha256": "ec0c2008a48ecb2d05bc72ad319923325067ff79ebd8111869d637b9b4af94d7"
     },
     {
       "path": "memory_manager.py",
@@ -88,7 +100,7 @@
     },
     {
       "path": "portability.py",
-      "sha256": "f20e592b214606e52e04518f2918cd0d151a3d97e3378e8875f03a9d65372c5f"
+      "sha256": "1590c7e8a8b27787e0d347122de95f4572d0107a7e2d2ab3b9cfcd0c157f5e0e"
     },
     {
       "path": "refprep.py",
@@ -116,7 +128,7 @@
     },
     {
       "path": "seedvc_engine.py",
-      "sha256": "cc16a511beebe268a83c1a579d12b88142c354b40181d80ecbd03d7ddcdf5dc2"
+      "sha256": "6fd74bfe36a11268c3f4084df70154093f4ad1872d78e72690c93f2731637842"
     },
     {
       "path": "seedvc_train.py",
@@ -124,15 +136,15 @@
     },
     {
       "path": "seedvc_worker.py",
-      "sha256": "f02fbd152b7ba4f47846e86f0f16392f68c96810614aacad9c1e2e3cff69d9c2"
+      "sha256": "d1621556800bb150c2905cb612f5ecc4a8a8084d7766d19067c8f4be874fff2d"
     },
     {
       "path": "server.py",
-      "sha256": "098bd78c35d4e65bca17f60b14777c694ec3eaca2760cf2e03ed4128da30c1a7"
+      "sha256": "56b1c3084f47cc8081aabf43f1e283848d3dae6c7a7df57d5fb2ad71ed18309a"
     },
     {
       "path": "static/app.js",
-      "sha256": "74525fb37b676778dbadc39c2748dd7417de101bd3d4d0e6a78d28eb23fe8315"
+      "sha256": "1cc7768d56d43b989f2f4990b8c8d130446d2efc81f0b7abb518de6cf894ab65"
     },
     {
       "path": "static/favicon.ico",
@@ -148,7 +160,7 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "cd746fe4bcfcd4a8a5cafec4d9af9541a14d43fbe8fab6e6c3d36272897d5736"
+      "sha256": "cf3277f25fb28e6499c203b0fa4aec182e8fd20bc620a7f5ebd03dfbb860220a"
     },
     {
       "path": "static/micpick.js",
@@ -156,7 +168,7 @@
     },
     {
       "path": "static/style.css",
-      "sha256": "887298774388483b4364d8c218ecbe90a7f23591631dd9b2ae2bb99f31fd694c"
+      "sha256": "0b3ddef8898e33046aface091b76612ea00a3efd07890e7b9ccd814b0353f3ec"
     },
     {
       "path": "static/worklet.js",
@@ -180,7 +192,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "f43a0292c674542a2d676a0f4f588a7ffbe1cbac25090df344b12ff1279f7820"
+      "sha256": "563d5c80c54e77e2f8454ecd5c14388f9ab3af77edc73b6f4736ada64527952c"
     },
     {
       "path": "voice_trainer.py",

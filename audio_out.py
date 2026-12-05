@@ -18,6 +18,8 @@ import time
 
 import numpy as np
 
+from loudness import VmicProcessor, comfort_noise_block
+
 VIRTUAL_RE = re.compile(r"cable|vb-audio|blackhole|voicemeeter|virtual|loopback|voice_clone_mic|null|soundflower", re.I)
 
 
@@ -33,6 +35,28 @@ def _to_float(pcm16: np.ndarray, volume: float) -> np.ndarray:
     return np.clip(pcm16.astype(np.float32) / 32768.0 * volume, -1.0, 1.0)
 
 
+def channel_candidates(role: str, max_out: int) -> list[int]:
+    """Channel counts to try when opening a device (1.4.6). The virtual cable gets the same audio on EVERY
+    channel it has (VB-Cable's 16-channel "CABLE In 16ch", or a renamed "Speakers (VB-Audio Virtual Cable)" with
+    a multi-channel mix format, otherwise left Discord with silence on all but channel 1). A monitor gets stereo."""
+    m = max(1, int(max_out or 1))
+    if role == "virtual":
+        cands = [min(m, 32), 8, 2, 1]
+    else:
+        cands = [2, 1]
+    out = []
+    for c in cands:
+        if 1 <= c <= m and c not in out:
+            out.append(c)
+    return out or [1]
+
+
+def fill_channels(y: np.ndarray, ch: int) -> np.ndarray:
+    """Mono -> (n, ch), the same signal on every channel."""
+    y = np.asarray(y, dtype=np.float32).reshape(-1, 1)
+    return np.ascontiguousarray(np.repeat(y, ch, axis=1)) if ch > 1 else np.ascontiguousarray(y)
+
+
 # -------------------------------------------------------------------------------- sinks
 class Sink:
     """One output device with its own writer thread, so several sinks are fed in parallel."""
@@ -45,9 +69,9 @@ class Sink:
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"sink-{role}")
         self.thread.start()
 
-    def submit(self, pcm16: np.ndarray, sr: int, volume: float, chunk_id=None):
+    def submit(self, pcm16: np.ndarray, sr: int, volume: float, chunk_id=None, stream: dict | None = None):
         try:
-            self.q.put_nowait((pcm16, sr, volume, chunk_id, time.time()))
+            self.q.put_nowait((pcm16, sr, volume, chunk_id, time.time(), stream))
         except queue.Full:
             self.stats["errors"] += 1
             self.stats["last_error"] = "output buffer full (device too slow); chunk dropped"
@@ -57,10 +81,13 @@ class Sink:
             item = self.q.get()
             if item is None:
                 break
-            pcm16, sr, vol, chunk_id, t_sub = item
+            pcm16, sr, vol, chunk_id, t_sub, stream = item
             t0 = time.time()
             try:
-                self.write(pcm16, sr, vol)
+                if stream is not None:
+                    self.write_stream(pcm16, sr, vol, stream)
+                else:
+                    self.write(pcm16, sr, vol)
             except Exception as e:  # noqa: BLE001
                 self.stats["errors"] += 1
                 self.stats["last_error"] = f"{type(e).__name__}: {e}"
@@ -75,6 +102,17 @@ class Sink:
 
     def write(self, pcm16, sr, vol):  # pragma: no cover - overridden
         raise NotImplementedError
+
+    def write_stream(self, pcm16, sr, vol, opts: dict):
+        """1.4.6 streaming blocks. Default: same as write(); the sound-device sink overrides it with a
+        callback stream fed from a jitter buffer, so blocks join without gaps."""
+        self.write(pcm16, sr, vol)
+
+    def stream_level_s(self) -> float:
+        return 0.0
+
+    def stream_stats(self) -> dict | None:
+        return None
 
     def close(self):
         self._stop = True
@@ -121,6 +159,12 @@ class SoundDeviceSink(Sink):
         self.stream = None
         self._dev_sr = None
         self._counted = False
+        self.cb_stream = None
+        self.jbuf = None
+        self._rs = None
+        self._ch = 1
+        self.comfort_noise = False
+        self._rng = np.random.default_rng()
         super().__init__(role, device_id, label)
 
     def _open(self):
@@ -132,26 +176,118 @@ class SoundDeviceSink(Sink):
             _sd_refresh(force=True)
             idx = resolve_sd_index(self.device_id)
             info = sd.query_devices(idx)
-            self._dev_sr = int(info["default_samplerate"])
-            self._ch = 2 if info["max_output_channels"] >= 2 else 1
-            self.stream = sd.OutputStream(device=idx, samplerate=self._dev_sr, channels=self._ch, dtype="float32")
+            self._dev_sr = int(info["default_samplerate"])   # the device's native rate: no rate change in the driver
+            err = None
+            for ch in channel_candidates(self.role, info["max_output_channels"]):
+                try:
+                    self.stream = sd.OutputStream(device=idx, samplerate=self._dev_sr, channels=ch, dtype="float32")
+                    self._ch = ch
+                    break
+                except Exception as e:  # noqa: BLE001  (some drivers refuse a channel count; try the next)
+                    err = e
+                    self.stream = None
+            if self.stream is None:
+                raise err or RuntimeError("could not open the output device")
             self.stream.start()
             _SD_OPEN += 1
             self._counted = True
 
     def write(self, pcm16, sr, vol):
+        if getattr(self, "cb_stream", None) is not None:   # back to phrase mode: let the stream drain, then switch
+            t_end = time.time() + min(1.0, self.stream_level_s() + 0.05)
+            while self.stream_level_s() > 0 and time.time() < t_end:
+                time.sleep(0.01)
+            self._close_cb()
         if self.stream is None:
             self._open()
         x = _resample(_to_float(pcm16, vol), sr, self._dev_sr)
-        if self._ch == 2:
-            x = np.stack([x, x], axis=1)
-        else:
-            x = x.reshape(-1, 1)
-        self.stream.write(np.ascontiguousarray(x))
+        self.stream.write(fill_channels(x, self._ch))
+
+    # ---- 1.4.6 streaming: callback output stream + jitter buffer (no gaps or clicks between blocks)
+    def _close_blocking(self):
+        global _SD_OPEN
+        try:
+            if self.stream:
+                self.stream.stop(); self.stream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.stream = None
+        with _SD_LOCK:
+            if self._counted:
+                self._counted = False
+                _SD_OPEN = max(0, _SD_OPEN - 1)
+
+    def _close_cb(self):
+        global _SD_OPEN
+        cb = getattr(self, "cb_stream", None)
+        self.cb_stream = None
+        if cb is not None:
+            try:
+                cb.stop(); cb.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with _SD_LOCK:
+                _SD_OPEN = max(0, _SD_OPEN - 1)
+
+    def _open_cb(self, target_s: float):
+        global _SD_OPEN
+        import sounddevice as sd
+        from live_stream import JitterBuffer
+        with _SD_LOCK:
+            _sd_refresh(force=True)
+            idx = resolve_sd_index(self.device_id)
+            info = sd.query_devices(idx)
+            self._dev_sr = int(info["default_samplerate"])
+            self.jbuf = JitterBuffer(self._dev_sr, target_s=target_s)
+            jb = self.jbuf
+            sink = self
+
+            def callback(outdata, frames, _time, _status):
+                y = jb.pull(frames)
+                if sink.comfort_noise:      # optional noise floor (virtual mic only), also fills gaps
+                    y = y + comfort_noise_block(frames, sink._rng)
+                outdata[:] = y.reshape(-1, 1)   # every channel gets the same audio
+            err = None
+            self.cb_stream = None
+            for ch in channel_candidates(self.role, info["max_output_channels"]):
+                try:
+                    self.cb_stream = sd.OutputStream(device=idx, samplerate=self._dev_sr, channels=ch, dtype="float32",
+                                                     latency="low", callback=callback)
+                    self._ch = ch
+                    break
+                except Exception as e:  # noqa: BLE001
+                    err = e
+            if self.cb_stream is None:
+                raise err or RuntimeError("could not open the output device")
+            self.cb_stream.start()
+            _SD_OPEN += 1
+        self._rs = None
+
+    def write_stream(self, pcm16, sr, vol, opts):
+        from live_stream import StreamResampler
+        if self.stream is not None:          # a phrase-mode stream is open on this device: switch over
+            self._close_blocking()
+        target = float(opts.get("jitter_s", 0.07))
+        if getattr(self, "cb_stream", None) is None:
+            self._open_cb(target)
+        elif abs(self.jbuf.target / self.jbuf.sr - target) > 0.001:
+            self.jbuf.set_target(target)
+        if self._rs is None or self._rs.sr_in != sr:
+            self._rs = StreamResampler(sr, self._dev_sr)
+        self.jbuf.push(self._rs.process(_to_float(pcm16, vol)))
+
+    def stream_level_s(self) -> float:
+        jb = getattr(self, "jbuf", None)
+        return jb.level_s() if jb is not None and getattr(self, "cb_stream", None) is not None else 0.0
+
+    def stream_stats(self) -> dict | None:
+        jb = getattr(self, "jbuf", None)
+        return jb.stats() if jb is not None else None
 
     def close(self):
         global _SD_OPEN
         super().close()
+        self._close_cb()
         try:
             if self.stream:
                 self.stream.stop(); self.stream.close()
@@ -168,7 +304,12 @@ class MockSink(Sink):
     """Collects what it would have played (used by tests and when no audio hardware exists)."""
     def __init__(self, role, device_id, label):
         self.received = []
+        self.stream_blocks = 0
         super().__init__(role, device_id, label)
+
+    def write_stream(self, pcm16, sr, vol, opts):
+        self.stream_blocks += 1
+        self.write(pcm16, sr, vol)
 
     def write(self, pcm16, sr, vol):
         self.received.append((time.time(), sr, np.clip(pcm16.astype(np.float32) * vol, -32768, 32767).astype("<i2")))
@@ -339,6 +480,7 @@ class Router:
             self.cfg["monitor_device"] = "auto"   # the old default "browser" played on the Windows default output (maybe a cable)
         self._mon = None
         self.sinks: dict = {}
+        self.vmic = VmicProcessor()      # 1.4.6: loudness + limiter on the virtual-mic path only
         self.mock_devices = None
         self.lock = threading.Lock()
         self._autodetected = False
@@ -535,19 +677,69 @@ class Router:
         return s
 
     # ---- playing: the same chunk goes to every active sink
+    def set_vmic(self, boost_db=None, normalize=None, comfort_noise=None) -> dict:
+        """Mic boost (dB), loudness normalisation and the comfort-noise floor for the virtual mic."""
+        with self.lock:
+            self.vmic.configure(boost_db=boost_db, normalize=normalize, comfort_noise=comfort_noise)
+            s = self.sinks.get("virtual")
+            if s is not None and hasattr(s, "comfort_noise"):
+                s.comfort_noise = self.vmic.comfort_noise
+            return self.vmic.public()
+
+    def _vmic_pcm(self, pcm16: np.ndarray, sr: int) -> np.ndarray:
+        y = self.vmic.process(pcm16.astype(np.float32) / 32768.0, sr)
+        return np.round(y * 32767).astype(np.int16)
+
+    def _virtual_sink(self):
+        vir = self._sink("virtual")
+        if vir is not None and hasattr(vir, "comfort_noise"):
+            vir.comfort_noise = self.vmic.comfort_noise
+        return vir
+
     def play(self, pcm16: np.ndarray, sr: int, chunk_id=None) -> dict:
         delivered = {"monitor": False, "virtual": False}
         with self.lock:
             mon = self._sink("monitor")
-            vir = self._sink("virtual")
+            vir = self._virtual_sink()
             if mon and vir and mon.device_id == vir.device_id:
                 mon = None  # same device selected twice: play once, never double up
             vol = self.cfg["monitor_volume"]
             if mon:
                 mon.submit(pcm16, sr, vol, chunk_id); delivered["monitor"] = True
-            if vir:
-                vir.submit(pcm16, sr, 1.0, chunk_id); delivered["virtual"] = True   # virtual mic always full level
+            if vir:   # virtual mic always full level, loudness-normalised and limited (1.4.6)
+                vir.submit(self._vmic_pcm(pcm16, sr), sr, 1.0, chunk_id); delivered["virtual"] = True
         return delivered
+
+    def play_stream(self, pcm16: np.ndarray, sr: int, jitter_s: float = 0.07, chunk_id=None) -> dict:
+        """1.4.6 streaming blocks: same routing as play() (monitor never a cable, virtual mic at full level),
+        but each sound card plays from a jitter buffer so consecutive blocks join seamlessly."""
+        delivered = {"monitor": False, "virtual": False}
+        opts = {"jitter_s": float(jitter_s)}
+        with self.lock:
+            mon = self._sink("monitor")
+            vir = self._virtual_sink()
+            if mon and vir and mon.device_id == vir.device_id:
+                mon = None
+            vol = self.cfg["monitor_volume"]
+            if mon:
+                mon.submit(pcm16, sr, vol, chunk_id, stream=opts); delivered["monitor"] = True
+            if vir:
+                vir.submit(self._vmic_pcm(pcm16, sr), sr, 1.0, chunk_id, stream=opts); delivered["virtual"] = True
+        return delivered
+
+    def stream_level_s(self) -> float:
+        """Audio queued in the output jitter buffers (the largest of monitor / virtual mic)."""
+        with self.lock:
+            sinks = list(self.sinks.values())
+        return max([s.stream_level_s() for s in sinks] or [0.0])
+
+    def stream_stats(self) -> dict:
+        with self.lock:
+            items = list(self.sinks.items())
+        return {role: st for role, s in items if (st := s.stream_stats())}
+
+    def monitor_in_browser(self) -> bool:
+        return bool(self.cfg.get("monitor_enabled")) and self.cfg.get("monitor_device") == "browser"
 
     def test_tone(self):
         sr = 24000

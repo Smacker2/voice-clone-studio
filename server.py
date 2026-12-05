@@ -34,6 +34,8 @@ import exporter
 import memory_manager as mm
 import model_host
 import seedvc_engine
+import live_stream
+import avatar as avatar_mod
 import voice_trainer as trainer
 import library as library_mod
 import train_queue
@@ -271,7 +273,11 @@ def set_active(vid):
 
 
 def _public(m):
-    return {**m, "url": f"/api/voices/{m['id']}/preview"}
+    pub = {**m, "url": f"/api/voices/{m['id']}/preview"}
+    av = m.get("avatar") if isinstance(m.get("avatar"), dict) else None
+    pub["avatar_url"] = (f"/api/voices/{m['id']}/avatar?v={av.get('updated', 0)}"
+                         if av and (VOICES / m["id"] / str(av.get("file", ""))).is_file() else None)
+    return pub
 
 
 def create_voice(wav: Path, source: str, duration: float, source_duration: float, trimmed: bool,
@@ -776,6 +782,45 @@ def voices_preview(vid: str):
     return FileResponse(voice_ref(vid), media_type="audio/wav")
 
 
+# ------------------------------------------------------------------ 1.4.6: voice pictures
+@app.post("/api/voices/{vid}/avatar")
+async def voices_avatar_set(vid: str, file: UploadFile = File(...)):
+    """Upload a picture for a voice (JPEG / PNG / WebP, up to 10 MB); stored square, 512 px."""
+    voice_ref(vid)
+    data = await file.read(avatar_mod.MAX_UPLOAD_BYTES + 1)
+    try:
+        blob, kind = await run_in_threadpool(avatar_mod.process, data)
+    except avatar_mod.AvatarError as e:
+        raise HTTPException(400, str(e))
+    with _cat_lock:
+        m = _read_meta(vid)
+        if m is None:
+            raise HTTPException(404, "Voice not found (it may have been deleted).")
+        m["avatar"] = avatar_mod.save(_vdir(vid), blob, kind)
+        _write_json(_vdir(vid) / "meta.json", m)
+        return _public(m)
+
+
+@app.delete("/api/voices/{vid}/avatar")
+def voices_avatar_delete(vid: str):
+    voice_ref(vid)
+    with _cat_lock:
+        m = _read_meta(vid) or {}
+        avatar_mod.remove(_vdir(vid))
+        m.pop("avatar", None)
+        _write_json(_vdir(vid) / "meta.json", m)
+        return _public(m)
+
+
+@app.get("/api/voices/{vid}/avatar")
+def voices_avatar_get(vid: str):
+    voice_ref(vid)
+    p = avatar_mod.current(_vdir(vid))
+    if p is None:
+        raise HTTPException(404, "This voice has no picture.")
+    return FileResponse(p, media_type=avatar_mod.media_type(p), headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/api/sample/{name}")      # legacy URL, kept for compatibility
 def get_sample(name: str):
     return FileResponse(voice_ref(Path(name).stem), media_type="audio/wav")
@@ -1234,21 +1279,241 @@ def live_test_converted(rid: str, vid: str, download: int = 0):
     return FileResponse(p, media_type="audio/wav", filename="cloned-test.wav" if download else None)
 
 
+# ------------------------------------------------------------------ 1.4.6: streaming live mode
+class LiveStreamRunner:
+    """One streaming Live session: a converter thread that turns mic blocks into voice blocks while you talk.
+
+    The receive loop pushes mic audio (push()); the thread converts each full block on the Seed-VC worker,
+    plays it through the router (monitor + virtual mic, jitter-buffered) and posts events for the browser
+    through `post` (thread-safe). Presets step down automatically when the GPU cannot keep up.
+    infer_engine / router / clock are injectable for the tests."""
+
+    STATS_EVERY_S = 0.5
+    MAX_ERRORS = 3
+    PITCH_EVERY_S = 1.5
+
+    def __init__(self, post, preset: str, ref_path: Path, checkpoint: Path | None, cfg: dict, tracker,
+                 engine=None, out=None, fx=None, target_f0: float | None = None, sr: int = 22050):
+        self.post = post
+        self.engine = engine or ENGINES
+        self.out = out or router
+        self.fx = fx or LIVEFX
+        self.ref_path = ref_path
+        self.checkpoint = checkpoint
+        self.cfg = cfg
+        self.tracker = tracker
+        self.target_f0 = target_f0
+        self.sr = sr
+        self.chosen = preset if preset in live_stream.STREAM_PRESETS else "balanced"
+        self.geom = live_stream.StreamGeometry(self.chosen, sr_out=sr)
+        self.conv = live_stream.StreamConverter(self._infer, self.geom)
+        self.mon = live_stream.RtfMonitor()
+        self.down = live_stream.StepDown()
+        self.stop_ev = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.errors = 0
+        self.failed = False
+        self.blocks_out = 0
+        self.lat_hist: list[float] = []
+        self.last_stats = 0.0
+        self.pitch_buf: list[np.ndarray] = []
+        self.pitch_n = 0
+        self.pitch_info = None
+        self.ref_s = None
+        self.speaking = False
+        self.trained = False
+        self.notice = None
+
+    # ---- worker side
+    def start_engine(self) -> dict:
+        """stream_start on the worker: caches the reference for this preset's prompt length."""
+        res = self.engine.stream_start(str(self.ref_path), self.geom.ref_s, str(self.checkpoint) if self.checkpoint else None)
+        self.ref_s = self.geom.ref_s
+        self.sr = int(res.get("sr") or self.sr)
+        if self.sr != self.geom.sr:
+            self.geom = live_stream.StreamGeometry(self.geom.preset, sr_out=self.sr)
+            self.conv.set_geometry(self.geom)
+        self.trained = bool(res.get("trained"))
+        if res.get("checkpoint_error"):
+            self.notice = f"The trained model for this voice could not be loaded ({res['checkpoint_error']}), so the base model is used."
+        return res
+
+    def _infer(self, window: np.ndarray, g, semitones: float):
+        import base64
+        pcm = (np.clip(window, -1.0, 1.0) * 32767).astype("<i2")
+        res = self.engine.stream_infer(base64.b64encode(pcm.tobytes()).decode("ascii"),
+                                       {"skip_head": g.skip_head, "skip_tail": g.skip_tail, "return_length": g.return_length,
+                                        "ce_dit_frames": g.ce_dit_frames, "diffusion_steps": g.steps,
+                                        "cfg_rate": g.cfg}, semitones)
+        y = np.frombuffer(base64.b64decode(res["pcm16"]), dtype="<i2").astype(np.float32) / 32768.0
+        return y, {"infer_s": res.get("infer_s"), "timings": res.get("timings")}
+
+    # ---- input side
+    def push(self, x: np.ndarray) -> None:
+        self.conv.push(x, time.time())
+
+    def flush(self) -> None:
+        self.conv.flush_input()
+        self.conv.reset_output()
+
+    def set_voice(self, ref_path: Path, checkpoint: Path | None, target_f0: float | None) -> None:
+        self.ref_path, self.checkpoint, self.target_f0 = ref_path, checkpoint, target_f0
+        self.ref_s = None      # re-cached by the converter thread before the next block
+
+    # ---- thread
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="live-stream")
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        self.conv.close()
+
+    def join(self, timeout: float = 2.0) -> None:
+        if self.thread:
+            self.thread.join(timeout)
+
+    def apply_preset(self, name: str, reason: str | None = None) -> None:
+        self.geom = live_stream.StreamGeometry(name, sr_out=self.sr)
+        self.conv.set_geometry(self.geom)
+        self.mon.clear()
+        self.down.reset(time.time())
+        if self.geom.ref_s != self.ref_s:
+            self.ref_s = None
+
+    def _loop(self) -> None:
+        while not self.stop_ev.is_set():
+            try:
+                self.tick()
+            except Exception as e:  # noqa: BLE001  (never let the thread die silently)
+                self.post({"type": "error", "message": f"Streaming stopped: {type(e).__name__}: {e}"})
+                self.failed = True
+                self.post({"type": "_fallback", "reason": str(e)})
+                return
+            if self.failed:
+                return
+
+    def tick(self, wait_s: float = 0.2) -> dict | None:
+        """Convert and play at most one block. Returns the step result (tests drive this directly)."""
+        if not self.conv.wait_block(wait_s):
+            return None
+        if self.fx.bypass:
+            self.conv.flush_input()
+            self.conv.reset_output()
+            return None
+        if self.ref_s is None:
+            try:
+                self.start_engine()
+            except Exception as e:  # noqa: BLE001
+                return self._error(e)
+        try:
+            r = self.conv.step()
+        except Exception as e:  # noqa: BLE001
+            return self._error(e)
+        if r is None:
+            return None
+        self.errors = 0
+        now = time.time()
+        if r["dropped"]:
+            self.mon.add_drop(now, r["dropped"])
+        if r["voiced"]:
+            self.mon.add(now, r["infer_s"], r["block_s"])
+            self._pitch(r["input"])
+        self.speaking = r["voiced"]
+        pcm = (np.clip(r["audio"], -1.0, 1.0) * 32767).astype(np.int16)
+        if self.fx.bypass:      # switched off while this block converted: drop it
+            return r
+        delivered = self.out.play_stream(pcm, self.geom.sr, jitter_s=self.geom.jitter_s, chunk_id=("stream", self.blocks_out))
+        self.blocks_out += 1
+        wait = max(0.0, (r["t_start"] - r["t_complete"])) if r.get("t_complete") else 0.0
+        lat = live_stream.latency_estimate_ms(self.geom, wait, r["infer_s"], self.out.stream_level_s())
+        if r["voiced"]:
+            self.lat_hist = (self.lat_hist + [lat])[-12:]
+        r["latency_ms"] = lat
+        r["delivered"] = delivered
+        if self.out.monitor_in_browser():
+            self.post({"type": "block", "sr": self.geom.sr, "seq": self.blocks_out})
+            self.post(pcm.tobytes())
+        decision = self.down.check(now, self.mon, self.geom.preset)
+        if decision and decision["action"] == "preset":
+            old = live_stream.STREAM_PRESETS[self.geom.preset]["label"]
+            self.apply_preset(decision["to"])
+            new = live_stream.STREAM_PRESETS[decision["to"]]["label"]
+            self.post({"type": "stepdown", "preset": decision["to"], "label": new,
+                       "message": (f"Your GPU could not keep up with the {old} preset, so Live switched to {new} "
+                                   f"({self.geom.public()['block_ms']} ms blocks) for this session.")})
+        elif decision and decision["action"] == "phrase":
+            self.post({"type": "suggest_mode", "mode": "phrase",
+                       "message": ("Even the Smooth preset is too slow on this computer right now (is a game or another "
+                                   "app using the GPU?). Phrase mode waits for each pause but never falls behind. Switch to Phrase mode?")})
+        if now - self.last_stats >= self.STATS_EVERY_S:
+            self.last_stats = now
+            self.post(self.stats())
+        return r
+
+    def stats(self) -> dict:
+        rtf = self.mon.rtf()
+        lat = (sum(self.lat_hist) / len(self.lat_hist)) if self.lat_hist else None
+        keeping = self.mon.keeping_up()
+        return {"type": "stream", "preset": self.geom.preset, "chosen": self.chosen,
+                "label": live_stream.STREAM_PRESETS[self.geom.preset]["label"], "geometry": self.geom.public(),
+                "rtf": None if rtf is None else round(rtf, 2), "keeping_up": keeping,
+                "latency_ms": None if lat is None else round(lat), "speaking": self.speaking,
+                "blocks": self.conv.blocks, "dropped": self.conv.dropped_blocks, "output": self.out.stream_stats(),
+                "pitch": self.pitch_info, "trained": self.trained}
+
+    def _pitch(self, blk: np.ndarray) -> None:
+        self.pitch_buf.append(blk)
+        self.pitch_n += len(blk)
+        if self.pitch_n < self.PITCH_EVERY_S * live_stream.IN_SR:
+            return
+        audio = np.concatenate(self.pitch_buf)
+        self.pitch_buf, self.pitch_n = [], 0
+        plan = _pitch_plan(audio, self.target_f0, self.cfg, self.tracker, "seedvc")
+        self.pitch_info = plan
+        self.conv.semitones = plan["shift"] if plan["applied"] else 0.0
+
+    def _error(self, e: Exception):
+        self.errors += 1
+        if getattr(e, "oom", False) and self.geom.preset != "smooth":
+            nxt = live_stream.next_preset(self.geom.preset)
+            self.apply_preset(nxt)
+            self.post({"type": "stepdown", "preset": nxt, "label": live_stream.STREAM_PRESETS[nxt]["label"],
+                       "message": "The graphics card ran out of memory, so Live switched to an easier streaming preset."})
+            return None
+        if self.errors >= self.MAX_ERRORS:
+            self.failed = True
+            self.post({"type": "_fallback", "reason": str(e)})
+        return None
+
+
 @app.websocket("/ws/live")
 async def ws_live(ws: WebSocket):
     """Client sends: JSON {"type":"start","voice_id":...} then binary int16 LE mono 16 kHz frames.
-    Server replies: JSON status/phrase messages, each phrase followed by a binary int16 LE chunk (sr in the JSON)."""
+    Server replies: JSON status/phrase messages, each phrase followed by a binary int16 LE chunk (sr in the JSON).
+    1.4.6 streaming mode: JSON "stream" stats twice a second, "stepdown" / "suggest_mode" notices, and (only when
+    the monitor is this browser) "block" messages each followed by a binary int16 block."""
     await ws.accept()
+    loop = asyncio.get_running_loop()
     seg = PhraseSegmenter()
     q: asyncio.Queue = asyncio.Queue()
+    evq: asyncio.Queue = asyncio.Queue()
     voice_ref_path = None
+    vid = None
     seq = 0
     session_engine = "freevc"
+    live_mode = "phrase"
+    streamer: LiveStreamRunner | None = None
+    sender = None
     tracker = pitch.PitchTracker(None)
     ratios: list[float] = []
     last_suggest = [0.0]
     live_counted = False
     was_bypass = [False]
+    last_level = [0.0]
+
+    def post(item):   # thread-safe: the streaming thread hands events to the sender task
+        loop.call_soon_threadsafe(evq.put_nowait, item)
 
     async def worker():
         nonlocal seq
@@ -1292,6 +1557,67 @@ async def ws_live(ws: WebSocket):
                                         "message": (f"Converting takes longer than you speak (about {sum(ratios[-3:]) / 3:.1f}x the length "
                                                     f"of your phrases), so the voice falls behind. Switch to {seedvc_engine.QUALITY_LABELS[nxt]}?")})
 
+    async def stream_sender():
+        """Forwards the streaming thread's events; on a fatal streaming error, falls back to phrase mode."""
+        nonlocal live_mode, streamer, task
+        while True:
+            item = await evq.get()
+            if item is None:
+                return
+            try:
+                if isinstance(item, (bytes, bytearray)):
+                    await ws.send_bytes(bytes(item))
+                elif item.get("type") == "_fallback":
+                    st, streamer = streamer, None
+                    if st:
+                        st.stop()
+                    live_mode = "phrase"
+                    if task is None or task.done():
+                        task = asyncio.create_task(worker())
+                    await ws.send_json({"type": "mode", "mode": "phrase", "packet_ms": 100,
+                                        "message": f"Streaming stopped working ({item.get('reason')}), so Live switched to Phrase mode."})
+                else:
+                    await ws.send_json(item)
+            except Exception:  # noqa: BLE001  (socket closed)
+                return
+
+    def _stream_unavailable(engine: str) -> str | None:
+        if engine != "seedvc":
+            return "Streaming needs the Seed-VC engine on an NVIDIA graphics card, so Live uses Phrase mode."
+        dev = str((getattr(ENGINES.worker, "info", None) or {}).get("device") or "")
+        if dev == "cpu":
+            return "Seed-VC is running on the CPU, which is far too slow for streaming, so Live uses Phrase mode."
+        return None
+
+    async def _start_stream(cfg: dict) -> str | None:
+        """Returns None when streaming started, else the reason it did not."""
+        nonlocal streamer, sender
+        why = _stream_unavailable(session_engine)
+        if why:
+            return why
+        ckpt = None
+        try:
+            ckpt = TRAINER.active_checkpoint(vid)
+        except Exception:  # noqa: BLE001
+            ckpt = None
+        ref = refprep.prepared_ref(voice_ref_path)
+        try:
+            tf0 = refprep.reference_f0(voice_ref_path)
+        except Exception:  # noqa: BLE001
+            tf0 = None
+        st = LiveStreamRunner(post, cfg.get("stream_preset", "balanced"), ref, ckpt, cfg, tracker, target_f0=tf0)
+        try:
+            await run_in_threadpool(st.start_engine)
+        except Exception as e:  # noqa: BLE001
+            return f"Streaming could not start ({e}), so Live uses Phrase mode."
+        if st.notice:
+            await ws.send_json({"type": "notice", "message": st.notice})
+        streamer = st
+        if sender is None:
+            sender = asyncio.create_task(stream_sender())
+        st.start()
+        return None
+
     task = None
     try:
         while True:
@@ -1312,6 +1638,8 @@ async def ws_live(ws: WebSocket):
                     ratios.clear()
                     plan = ENGINES.resolve(start_install=True)
                     session_engine = plan["engine"]
+                    if session_engine == "seedvc" and TRAINER.busy():
+                        session_engine = "freevc"
                     if plan.get("notice"):
                         await ws.send_json({"type": "notice", "message": plan["notice"]})
                     if session_engine == "seedvc":
@@ -1322,29 +1650,61 @@ async def ws_live(ws: WebSocket):
                         except Exception as e:  # noqa: BLE001
                             session_engine = "freevc"
                             await ws.send_json({"type": "notice", "message": f"Seed-VC could not start ({e}). Using FreeVC instead."})
-                    if session_engine == "freevc":
+                    cfg = ENGINES.settings.get()
+                    live_mode = "phrase"
+                    if cfg.get("live_mode", "stream") == "stream" and streamer is None:
+                        why = await _start_stream(cfg)
+                        if why is None:
+                            live_mode = "stream"
+                        else:
+                            await ws.send_json({"type": "notice", "message": why})
+                    elif streamer is not None:
+                        live_mode = "stream"
+                    if live_mode == "phrase" and session_engine == "freevc":
                         await ws.send_json({"type": "status", "message": vc_state["message"] if vc_state["status"] != "ready" else "Voice changer ready", "state": "loading"})
                         try:
                             await run_in_threadpool(ensure_vc)
                         except Exception as e:  # noqa: BLE001
                             await ws.send_json({"type": "error", "message": f"Voice-conversion model failed to load: {e}"}); continue
-                    task = asyncio.create_task(worker())
+                    if live_mode == "phrase" and (task is None or task.done()):
+                        task = asyncio.create_task(worker())
                     if not live_counted:
                         live_counted = True
                         ACTIVITY.live_enter()      # nothing is freed from under a running Live session
                     dmic = await run_in_threadpool(MIC.apply)     # Discord follows the system default microphone
                     await ws.send_json({"type": "ready", "voice_id": vid, "backend": router.backend,
                                         "engine": session_engine, "engine_label": seedvc_engine.ENGINE_LABELS[session_engine],
-                                        "mode": "Live (voice conversion, near-live, phrase by phrase)",
+                                        "live_mode": live_mode,
+                                        "packet_ms": live_stream.CLIENT_PACKET_MS if live_mode == "stream" else 100,
+                                        "stream": streamer.geom.public() if streamer else None,
+                                        "mode": ("Live (streaming: converts while you talk)" if live_mode == "stream"
+                                                 else "Live (voice conversion, near-live, phrase by phrase)"),
                                         "discord_mic": {"ok": dmic.get("ok"), "message": dmic.get("message", "")}})
+                elif data.get("type") == "preset":     # 1.4.6: change the streaming latency preset mid-session
+                    pname = data.get("preset")
+                    if streamer is not None and pname in live_stream.STREAM_PRESETS:
+                        streamer.chosen = pname
+                        streamer.apply_preset(pname)
+                        await ws.send_json({"type": "preset", "preset": pname, "stream": streamer.geom.public()})
                 elif data.get("type") == "voice":      # switch voice mid-session
                     try:
                         voice_ref_path = voice_ref(data.get("voice_id"))
+                        vid = data.get("voice_id")
                         tracker.shift = None          # a different target voice: start the shift smoothing over
+                        if streamer is not None:
+                            try:
+                                ck = TRAINER.active_checkpoint(vid)
+                            except Exception:  # noqa: BLE001
+                                ck = None
+                            try:
+                                tf0 = refprep.reference_f0(voice_ref_path)
+                            except Exception:  # noqa: BLE001
+                                tf0 = None
+                            streamer.set_voice(refprep.prepared_ref(voice_ref_path), ck, tf0)
                         await ws.send_json({"type": "voice", "voice_id": data["voice_id"]})
                     except HTTPException as e:
                         await ws.send_json({"type": "error", "message": e.detail})
-            elif msg.get("bytes") is not None and task is not None:
+            elif msg.get("bytes") is not None and (task is not None or streamer is not None):
                 raw16 = np.frombuffer(msg["bytes"], dtype="<i2")
                 x = raw16.astype(np.float32) / 32768.0
                 if LIVEFX.bypass:
@@ -1352,14 +1712,29 @@ async def ws_live(ws: WebSocket):
                     if not was_bypass[0]:
                         was_bypass[0] = True
                         seg = PhraseSegmenter()       # a half-spoken phrase is dropped, not converted later
+                        if streamer is not None:
+                            streamer.flush()
                         await ws.send_json({"type": "fx", **LIVEFX.public()})
-                    router.play(raw16.copy(), LIVE_IN_SR, chunk_id="bypass")
+                    if streamer is not None:
+                        router.play_stream(raw16.copy(), LIVE_IN_SR, jitter_s=0.04, chunk_id="bypass")
+                    else:
+                        router.play(raw16.copy(), LIVE_IN_SR, chunk_id="bypass")
                     lvl = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
                     await ws.send_json({"type": "level", "level": round(min(1.0, lvl * 6), 3), "speaking": False, "bypass": True})
                     continue
                 if was_bypass[0]:
                     was_bypass[0] = False
+                    if streamer is not None:
+                        streamer.flush()
                     await ws.send_json({"type": "fx", **LIVEFX.public()})
+                if streamer is not None:
+                    streamer.push(x)
+                    now = time.time()
+                    if now - last_level[0] >= 0.1:     # 40 ms packets: ten level updates a second are plenty
+                        last_level[0] = now
+                        lvl = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+                        await ws.send_json({"type": "level", "level": round(min(1.0, lvl * 6), 3), "speaking": streamer.speaking})
+                    continue
                 phrases, level = seg.feed(x)
                 await ws.send_json({"type": "level", "level": round(level, 3), "speaking": seg.in_speech})
                 for p in phrases:
@@ -1367,6 +1742,15 @@ async def ws_live(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        if streamer is not None:
+            st = streamer
+            st.stop()
+            def _end_stream():
+                st.join(3.0)
+                ENGINES.stream_stop()
+            threading.Thread(target=_end_stream, daemon=True).start()
+        if sender is not None:
+            evq.put_nowait(None)
         if live_counted:
             ACTIVITY.live_exit()
             if not ACTIVITY.live_active():     # last Live session ended: give the user's own microphone back
@@ -1511,6 +1895,24 @@ class VoiceSettingsReq(BaseModel):
     live_ref: str | None = None
     device: str | None = None
     tier: str | None = None
+    live_mode: str | None = None        # 1.4.6: "stream" | "phrase"
+    stream_preset: str | None = None    # 1.4.6: "low" | "balanced" | "smooth"
+    mic_boost_db: float | None = None   # 1.4.6: virtual-mic boost (dB)
+    vmic_normalize: bool | None = None  # 1.4.6: loudness-normalise the virtual mic
+    comfort_noise: bool | None = None   # 1.4.6: very quiet noise floor on the virtual mic (off by default)
+
+
+def _apply_vmic_settings() -> None:
+    """Push the virtual-mic loudness settings (saved with the voice settings) to the audio router."""
+    try:
+        c = ENGINES.settings.get()
+        router.set_vmic(boost_db=c.get("mic_boost_db", 0.0), normalize=c.get("vmic_normalize", True),
+                        comfort_noise=c.get("comfort_noise", False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_apply_vmic_settings()
 
 
 @app.get("/api/voice-settings")
@@ -1525,6 +1927,7 @@ def voice_settings_post(req: VoiceSettingsReq):
         ENGINES.settings.update(req.model_dump(exclude_none=True))
     except ValueError as e:
         raise HTTPException(400, str(e))
+    _apply_vmic_settings()
     try:
         ENGINES.apply_device()  # a new device restarts the warm worker on the next phrase
     except Exception:  # noqa: BLE001
@@ -1555,7 +1958,10 @@ def devices_get():
 def devices_apply_tier():
     """Apply the tier's recommended live quality and reference length."""
     t = ENGINES.tier()
-    ENGINES.settings.update({"live_quality": t["live_quality"], "live_ref": t["live_ref"]})
+    ch = {"live_quality": t["live_quality"], "live_ref": t["live_ref"]}
+    if t.get("stream_preset"):
+        ch["stream_preset"] = t["stream_preset"]
+    ENGINES.settings.update(ch)
     return ENGINES.settings.public()
 
 
@@ -1938,7 +2344,8 @@ def library_list():
                 queued[e.get("id")] = queued.get(e.get("id"), 0) + 1
     items = [_lib_item_view(i, voices, queued) for i in LIB.items()]
     usage = LIB.usage()
-    return {"items": items, "voices": [{"id": m["id"], "name": m["name"], "source_item": m.get("source_item")} for m in voices.values()],
+    return {"items": items, "voices": [{"id": m["id"], "name": m["name"], "source_item": m.get("source_item"),
+                        "avatar_url": _public(m).get("avatar_url")} for m in voices.values()],
             "usage": usage, "folder": str(LIB.root), "sample_seconds": MAX_SAMPLE_SECONDS}
 
 

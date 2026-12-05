@@ -112,19 +112,27 @@ LIVE_REF_S = {"full": 15.0, "medium": 10.0, "short": 6.0}
 LIVE_REF_LABELS = {"full": "Full (15 s)", "medium": "Medium (10 s)", "short": "Short (6 s, fastest)"}
 
 VOICE_SETTINGS_DEFAULTS = {"pitch_mode": "auto", "pitch_manual": 0.0, "live_quality": "balanced", "test_quality": "max",
-                           "live_ref": "full", "device": "auto", "tier": "auto"}
+                           "live_ref": "full", "device": "auto", "tier": "auto",
+                           "live_mode": "stream", "stream_preset": "balanced",
+                           "mic_boost_db": 0.0, "vmic_normalize": True, "comfort_noise": False}
+MIC_BOOST_RANGE = (-12.0, 18.0)   # dB, virtual-mic "Mic boost" slider (1.4.6)
+
+# Streaming live mode (1.4.6): block-by-block conversion while you talk. Presets live in live_stream.py (main app);
+# the names are repeated here because this module must stay importable by the worker without numpy.
+LIVE_MODES = ("stream", "phrase")
+STREAM_PRESET_NAMES = ("low", "balanced", "smooth")
 
 # GPU tiers (1.4.0): picked from the card's memory, shown in Settings, can be overridden.
 # live_quality / live_ref are only applied when the user presses "Apply" (they are recommendations);
 # train_batch / train_accum are what "Train this voice" uses (effective batch = batch x accumulation).
 TIERS = {
-    "cpu":    {"label": "CPU only", "live_quality": "fast", "live_ref": "short", "train_batch": 0, "train_accum": 0,
+    "cpu":    {"label": "CPU only", "live_quality": "fast", "live_ref": "short", "stream_preset": "smooth", "train_batch": 0, "train_accum": 0,
                "note": "No usable NVIDIA GPU: Seed-VC is far slower than real time and training is not available."},
-    "small":  {"label": "Up to 6 GB", "live_quality": "fast", "live_ref": "medium", "train_batch": 1, "train_accum": 4,
+    "small":  {"label": "Up to 6 GB", "live_quality": "fast", "live_ref": "medium", "stream_preset": "smooth", "train_batch": 1, "train_accum": 4,
                "note": "Small card: Fast live preset, training with batch 1 x 4 accumulation."},
-    "medium": {"label": "8 GB class", "live_quality": "balanced", "live_ref": "medium", "train_batch": 1, "train_accum": 2,
+    "medium": {"label": "8 GB class", "live_quality": "balanced", "live_ref": "medium", "stream_preset": "balanced", "train_batch": 1, "train_accum": 2,
                "note": "8 GB card (e.g. RTX 2070 Super / 3060 Ti / 4060): Balanced live, 10 s reference, training batch 1 x 2."},
-    "large":  {"label": "12 GB or more", "live_quality": "best", "live_ref": "full", "train_batch": 2, "train_accum": 1,
+    "large":  {"label": "12 GB or more", "live_quality": "best", "live_ref": "full", "stream_preset": "low", "train_batch": 2, "train_accum": 1,
                "note": "12 GB or more: Best live preset, full reference, training batch 2."},
 }
 TIER_ORDER = ("cpu", "small", "medium", "large")
@@ -822,6 +830,39 @@ class Worker:
                 raise WorkerError(res.get("error") or "Seed-VC conversion failed")
             return res
 
+    def call(self, cmd: str, params: dict, timeout: float = 30.0) -> dict:
+        """Any other worker command (1.4.6 streaming: stream_start / stream_infer / stream_stop)."""
+        self._enter()
+        try:
+            with self._lock:
+                if not (self.alive() and self.status == "ready"):
+                    self._start_locked()
+                self._next_id += 1
+                rid = self._next_id
+                try:
+                    self.proc.stdin.write(json.dumps({"id": rid, "cmd": cmd, **params}) + "\n")
+                    self.proc.stdin.flush()
+                except (OSError, ValueError) as e:
+                    self._kill()
+                    self.status, self.error = "error", "The Seed-VC worker stopped unexpectedly."
+                    raise WorkerError(self.error) from e
+                while True:
+                    try:
+                        res = self._read_json(timeout)
+                    except WorkerError as e:
+                        self._kill()
+                        self.status, self.error = "error", str(e)
+                        raise
+                    if res.get("id") == rid:
+                        break
+                if not res.get("ok"):
+                    err = WorkerError(res.get("error") or f"Seed-VC {cmd} failed")
+                    err.oom = bool(res.get("oom"))
+                    raise err
+                return res
+        finally:
+            self._leave()
+
     def _kill(self):
         p, self.proc = self.proc, None
         if p is None:
@@ -876,6 +917,19 @@ class VoiceSettings:
             out["device"] = d["device"]
         if d.get("tier") == "auto" or d.get("tier") in TIERS:
             out["tier"] = d["tier"]
+        if d.get("live_mode") in LIVE_MODES:
+            out["live_mode"] = d["live_mode"]
+        if d.get("stream_preset") in STREAM_PRESET_NAMES:
+            out["stream_preset"] = d["stream_preset"]
+        try:
+            b = float(d.get("mic_boost_db", 0.0))
+            if b == b:
+                out["mic_boost_db"] = round(max(MIC_BOOST_RANGE[0], min(MIC_BOOST_RANGE[1], b)), 1)
+        except (TypeError, ValueError):
+            pass
+        for k in ("vmic_normalize", "comfort_noise"):
+            if isinstance(d.get(k), bool):
+                out[k] = d[k]
         return out
 
     def get(self) -> dict:
@@ -905,6 +959,19 @@ class VoiceSettings:
                 raise ValueError("device must be auto, cpu or cuda:<number>")
             if k == "tier" and v != "auto" and v not in TIERS:
                 raise ValueError("tier must be auto, cpu, small, medium or large")
+            if k == "live_mode" and v not in LIVE_MODES:
+                raise ValueError("live_mode must be stream or phrase")
+            if k == "stream_preset" and v not in STREAM_PRESET_NAMES:
+                raise ValueError("stream_preset must be low, balanced or smooth")
+            if k in ("vmic_normalize", "comfort_noise") and not isinstance(v, bool):
+                raise ValueError(f"{k} must be true or false")
+            if k == "mic_boost_db":
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError("mic_boost_db must be a number") from None
+                if f != f:
+                    raise ValueError("mic_boost_db must be a number")
             if k == "pitch_manual":
                 try:
                     f = float(v)
@@ -928,7 +995,9 @@ class VoiceSettings:
     def public(self) -> dict:
         return {**self.get(), "live_steps": dict(LIVE_QUALITY_STEPS), "test_steps": dict(TEST_QUALITY_STEPS),
                 "labels": dict(QUALITY_LABELS), "max_shift": MAX_PITCH_SHIFT,
-                "live_ref_s": dict(LIVE_REF_S), "live_ref_labels": dict(LIVE_REF_LABELS)}
+                "live_ref_s": dict(LIVE_REF_S), "live_ref_labels": dict(LIVE_REF_LABELS),
+                "live_modes": list(LIVE_MODES), "stream_presets": list(STREAM_PRESET_NAMES),
+                "mic_boost_range": list(MIC_BOOST_RANGE)}
 
 
 def valid_device_pref(v) -> bool:
@@ -1109,6 +1178,35 @@ class EngineManager:
             self.fails += 1
             self.last_error = str(e)
             raise
+
+    # ---------------------------------------------------------------- streaming (1.4.6)
+    def stream_start(self, target: str, ref_s: float, checkpoint: str | None = None) -> dict:
+        self.apply_device()
+        params = {"target": str(target), "max_ref_s": float(ref_s)}
+        if checkpoint:
+            params["checkpoint"] = str(checkpoint)
+        try:
+            res = self.worker.call("stream_start", params, timeout=120.0)
+            self.fails = 0
+            return res
+        except WorkerError as e:
+            self.fails += 1
+            self.last_error = str(e)
+            raise
+
+    def stream_infer(self, pcm16_b64: str, geom: dict, semitones: float = 0.0, timeout: float = 10.0) -> dict:
+        """One streaming block. geom: skip_head, skip_tail, return_length, ce_dit_frames, diffusion_steps, cfg_rate."""
+        params = {"pcm16": pcm16_b64, **geom}
+        if semitones and abs(semitones) >= 0.05:
+            params["semitones"] = round(max(-MAX_PITCH_SHIFT, min(MAX_PITCH_SHIFT, float(semitones))), 2)
+        return self.worker.call("stream_infer", params, timeout=timeout)
+
+    def stream_stop(self) -> None:
+        try:
+            if self.worker.alive():
+                self.worker.call("stream_stop", {}, timeout=5.0)
+        except WorkerError:
+            pass
 
     def _pub_pick(self) -> dict:
         return _pub_pick_impl(self.device_pick())
