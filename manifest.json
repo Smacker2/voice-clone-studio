@@ -1,10 +1,10 @@
 {
-  "version": "1.4.7",
-  "notes": "Mic sensitivity: input gain (0 to +24 dB, with a soft limiter), a voice-detection threshold drawn on the live input meter, Auto-calibrate (3 s quiet then 3 s talking), and toggles for the browser\u2019s noise suppression, automatic gain control and echo cancellation. Settings apply immediately to streaming, phrase mode and test clips. The default detection threshold is a little more sensitive, and streaming keeps a 200 ms pre-roll and a 300 ms hangover so word starts and endings are not cut off.",
+  "version": "1.4.8",
+  "notes": "Models now preload in the background shortly after the app opens, so Live starts much faster. The header shows Loading models\u2026 then Ready; pressing Live or Convert during the preload just waits for the same load. New Settings: Preload models at startup (on by default), Load models now, and Unload models after idle (off by default; 15/30/60 min), which replaces Free memory when idle. If it can't preload (no NVIDIA card, low free graphics memory, out of memory) it logs it and the models load on first use as before.",
   "files": [
     {
       "path": "README.md",
-      "sha256": "8e2dae24b39b2e3000979a1ac329d9f32129fccd90d63761c5ff5549d3838fce"
+      "sha256": "79acd21375a0132592a455096feefe1e6f65daa88026d36115f1c681eb526376"
     },
     {
       "path": "amd_gpu.py",
@@ -60,7 +60,7 @@
     },
     {
       "path": "installer.iss",
-      "sha256": "9403b6d23cd6a165e9e3dbb942685b6b165253b4ca77b2aed918ad11f57b1c80"
+      "sha256": "40d67f1be433804816f515e9d182e432b01a929763d99a6c9139288cbcec9249"
     },
     {
       "path": "launch-hidden.vbs",
@@ -84,7 +84,7 @@
     },
     {
       "path": "memory_manager.py",
-      "sha256": "addcc797d1797fe54f07055f9169fa1d41b3c6a70fc33808ee2852116872f746"
+      "sha256": "868d28c8416c6ee3c5a083dead27ab78dbd0a816a043d1c647832c8e382a2096"
     },
     {
       "path": "mic_default.py",
@@ -105,6 +105,10 @@
     {
       "path": "portability.py",
       "sha256": "1590c7e8a8b27787e0d347122de95f4572d0107a7e2d2ab3b9cfcd0c157f5e0e"
+    },
+    {
+      "path": "preload.py",
+      "sha256": "6435885dd28d4ab30a33762498913a7210a7ae39214b59105f8e28a697462fd9"
     },
     {
       "path": "refprep.py",
@@ -144,11 +148,11 @@
     },
     {
       "path": "server.py",
-      "sha256": "03adf3a9622899e85f5538b86ed88563e00eadbf06aacec26f90ef2fe0e87438"
+      "sha256": "59d9ef2c7d81be908802f38b7a027cba1d016fcec3ffd41337bb8c338295dc95"
     },
     {
       "path": "static/app.js",
-      "sha256": "47ef7615502ba2c5bfa63e7a72c57b32135d45450335fce4dfb550a4d6aa591e"
+      "sha256": "d6c5f73c775d19f047f24d7b73dee0d44206b3633d7b714783d2faad4e7a6560"
     },
     {
       "path": "static/favicon.ico",
@@ -164,7 +168,7 @@
     },
     {
       "path": "static/index.html",
-      "sha256": "2f204b13dd4f9bf4480504caf9c3f8b0b51aa33d3f711aca61645496c9f38d84"
+      "sha256": "bb8fb495875ca23cff65d794b7bb01dbca12ce3da1a468d2e17bbf47fe6b6047"
     },
     {
       "path": "static/micpick.js",
@@ -196,7 +200,7 @@
     },
     {
       "path": "version.txt",
-      "sha256": "794d9bfd2d064be2041cba080923b3e39ba3bec84c35794780482852b5f4007e"
+      "sha256": "7df3598542760c06a06a832d7cbc12bd20b3fd1beae5c8c0399e9642f7073717"
     },
     {
       "path": "voice_trainer.py",

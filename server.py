@@ -32,6 +32,7 @@ import pitch
 import refprep
 import exporter
 import memory_manager as mm
+import preload as preload_mod
 import model_host
 import seedvc_engine
 import live_stream
@@ -149,9 +150,8 @@ MICIN = mic_sens.MicSettings()
 
 _LAZY_XTTS_MSG = "Loads the first time you generate speech (frees its memory again when idle)"
 _LAZY_VC_MSG = "Not loaded yet (loads the first time you use Live)"
-state = {"status": "idle" if MEMSET.get()["free_when_idle"] else "loading",
-         "message": _LAZY_XTTS_MSG if MEMSET.get()["free_when_idle"] else "Starting...",
-         "device": None, "error": None, "generating": False}
+# 1.4.8: the text-to-speech model always loads on first use; at startup only the Live models are preloaded (PRELOAD)
+state = {"status": "idle", "message": _LAZY_XTTS_MSG, "device": None, "error": None, "generating": False}
 vc_state = {"status": "idle", "message": _LAZY_VC_MSG, "error": None}
 _vc_lock = threading.Lock()
 _xtts_lock = threading.Lock()
@@ -174,7 +174,7 @@ def _err_text(e: BaseException) -> str:
 
 
 def load_model():
-    """Load XTTS-v2 now. Runs at startup only when 'Free memory when idle' is off; otherwise on first use."""
+    """Load XTTS-v2 now (first use, or first use after an idle unload). Concurrent callers wait on the same load."""
     with _xtts_lock:
         if XTTS.loaded and state["status"] == "ready":
             return
@@ -189,13 +189,6 @@ def load_model():
         except Exception as e:  # noqa: BLE001
             state.update(status="error", message="Model failed to load", error=_err_text(e))
             raise
-
-
-def _load_model_bg():
-    try:
-        load_model()
-    except Exception:  # noqa: BLE001  (the error is shown in the status pill)
-        pass
 
 
 def ensure_vc():
@@ -394,7 +387,7 @@ def status():
         "max_sample_seconds": MAX_SAMPLE_SECONDS, "youtube": yt_available(),
         "max_text_chars": MAX_TEXT_CHARS, "active_voice": get_active(), "frozen": FROZEN,
         "version": updater.read_version(_version_root()), "app_name": "Phantom Voices",
-        "engine": _engine_summary(),
+        "engine": _engine_summary(), "preload": _preload_public(),
         "fx": LIVEFX.public(), "hotkey": {"binding": HOTKEY.settings()["binding"], "registered": HOTKEY.state["registered"]},
     }
 
@@ -846,8 +839,6 @@ def _xtts_generate(text: str, sample: Path, language: str, out: Path) -> None:
 
 @app.post("/api/generate")
 async def generate(req: GenRequest):
-    if state["status"] == "loading" and not MEMSET.get()["free_when_idle"]:
-        raise HTTPException(503, "The model is not ready yet: " + (state.get("error") or state["message"]))
     text = req.text.strip()
     if not text:
         raise HTTPException(400, "Type some text to speak.")
@@ -1826,6 +1817,69 @@ REAPER = mm.IdleReaper(MEMSET, RESOURCES, after_free=mm.release_process_memory)
 atexit.register(REAPER.stop)
 
 
+# ------------------------------------------------------------------ preload (1.4.8)
+PRELOAD_DELAY_S = 2.0          # let the window and the server come up first
+PRELOAD_MIN_FREE_VRAM_MB = 1800  # Seed-VC streaming needs about 1.5 GB; with less free (a game is running) do not try
+
+
+def _preload_work(report) -> dict:
+    """What the background preload loads: the engine Live would use (Seed-VC, or FreeVC when Seed-VC is not set up)
+    and the last-used voice's prepared reference. Same loaders as normal use, so the VRAM use is identical and a
+    Live / Convert that starts meanwhile waits on this very load (Worker._lock / _vc_lock) instead of loading twice."""
+    if ACTIVITY.live_active():
+        raise preload_mod.Skip("Live is already running.")
+    if TRAINER.busy() or QUEUE.busy():
+        raise preload_mod.Skip("A voice is training, so the models are not preloaded.")
+    if not ENGINES.gpu().get("present"):
+        raise preload_mod.Skip("No NVIDIA graphics card found, so nothing is preloaded (models load when you use them).")
+    plan = ENGINES.resolve(start_install=False)        # never starts an install
+    loaded: list[str] = []
+    if plan["engine"] == "seedvc":
+        g = mm.gpu_usage([os.getpid()])
+        if g.get("available") and g.get("total_mb") is not None and g.get("used_mb") is not None \
+                and g["total_mb"] - g["used_mb"] < PRELOAD_MIN_FREE_VRAM_MB:
+            raise preload_mod.Skip("Not enough free graphics memory right now, so the models load when you start Live.")
+        report("Loading Seed-VC on your GPU…")
+        ENGINES.apply_device()
+        ENGINES.worker.start()        # blocks on the worker lock if Live got there first; no failure counter is touched
+        loaded.append("seedvc")
+    else:
+        report("Loading the voice changer…")
+        ensure_vc()
+        loaded.append("vc")
+    vid = get_active()                 # the last voice the user picked
+    if vid:
+        report("Preparing your last voice…")
+        try:
+            ref = voice_ref(vid)
+            refprep.prepared_ref(ref)
+            refprep.reference_f0(ref)
+        except Exception:  # noqa: BLE001  (the voice is prepared again when Live starts)
+            pass
+    return {"loaded": loaded, "voice": vid}
+
+
+PRELOAD = preload_mod.Preloader(_preload_work, enabled=lambda: MEMSET.get()["preload_at_startup"])
+
+
+def _preload_public() -> dict:
+    d = PRELOAD.public()
+    d["models_loaded"] = bool(any(r.loaded() for r in RESOURCES[1:]))   # Live models actually in memory right now
+    return d
+
+
+@app.get("/api/preload")
+def preload_status():
+    return _preload_public()
+
+
+@app.post("/api/preload/run")
+def preload_run():
+    """'Load models now': preload again (also after an idle unload), even when startup preloading is switched off."""
+    started = PRELOAD.start(force=True)
+    return {"started": started, **_preload_public()}
+
+
 def _memory_snapshot() -> dict:
     me = os.getpid()
     app = mm.process_memory(me, children=False)  # the model processes are listed (and counted) separately
@@ -1858,6 +1912,7 @@ def memory_status():
 class MemorySettingsReq(BaseModel):
     free_when_idle: bool | None = None
     idle_minutes: int | None = None
+    preload_at_startup: bool | None = None
 
 
 @app.post("/api/memory/settings")
@@ -3346,9 +3401,9 @@ def serve(open_browser=True, block=True):
         print("Logging setup failed:", _e)
     if not ffmpeg_ok():
         print("\n" + "=" * 70 + "\nERROR: " + FFMPEG_MISSING + "\n" + "=" * 70 + "\n")
-    if not MEMSET.get()["free_when_idle"]:    # old behaviour: load XTTS at startup and keep it
-        threading.Thread(target=_load_model_bg, daemon=True, name="pv-xtts-load").start()
     REAPER.start()
+    if not os.environ.get("VCS_SKIP_PRELOAD"):   # 1.4.8: load the Live models in the background (never blocks startup)
+        PRELOAD.start(delay=PRELOAD_DELAY_S)
     QUEUE.start()
     threading.Thread(target=HOTKEY.apply, daemon=True, name="pv-hotkey-apply").start()
     threading.Thread(target=_engine_bg_detect, daemon=True, name="pv-gpu-detect").start()

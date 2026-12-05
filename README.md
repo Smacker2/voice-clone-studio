@@ -315,6 +315,26 @@ forces a backend.
 * Speak in the style you want to hear (calm → calm). Re-record if the first clone sounds off; results vary by voice.
 
 
+## New in 1.4.8
+
+### Models preload in the background
+Loading the voice models onto the graphics card is the slow part of starting Live. From 1.4.8 the app starts that
+work by itself, about two seconds after it opens, in a background thread, so the window and the rest of the app are
+usable straight away:
+
+* It loads what Live would use: Seed-VC (or FreeVC when Seed-VC is not set up) and prepares your **last-used voice**.
+  It uses the same loaders as normal use, so the graphics memory used is the same (Seed-VC streaming is about 1.5 GB).
+  The text-to-speech model still loads the first time you generate speech.
+* The header pill shows **Loading models…** and then **Ready**. If you press Live, or convert a test clip, while the
+  preload is still running, it waits for that same load: nothing is loaded twice.
+* If it cannot preload (no NVIDIA card, less than about 1.8 GB of free graphics memory because a game is running,
+  out of memory, Live or training already running), it logs the reason and carries on. The models then load on first
+  use exactly as before. Startup never fails because of it.
+* **Settings → Live & hotkey → Memory:** **Preload models at startup** (on by default; takes effect at the next start),
+  **Load models now**, and **Unload models after idle** (Off by default, or 15 / 30 / 60 minutes). With an idle time
+  set, unused models are freed after that long and load again on demand. This replaces the old "Free memory when
+  idle" checkbox (which was on, at 5 minutes, by default). A choice saved by an older version is kept.
+
 ## New in 1.4.7
 
 ### Mic sensitivity
@@ -531,7 +551,8 @@ seedvc_worker.py Seed-VC inference process (runs in data/engines/seed-vc-venv)  
 refprep.py       reference preparation + quality report (best single take 15-25 s or stitched; loudness) for both engines
 tts_worker.py    XTTS-v2 / FreeVC model process (loads on first use; ended after the idle time to free RAM and VRAM)
 model_host.py    starts, talks to and stops those model processes (lazy start, idle checks, in-process mode for the exe)
-memory_manager.py  "Free memory when idle" settings, idle reaper, Live guard, RAM / GPU memory readouts
+memory_manager.py  preload / "Unload models after idle" settings, idle reaper, Live guard, RAM / GPU memory readouts
+preload.py         1.4.8 background model preloading (one run at a time, never crashes startup)
 pitch.py         median-F0 (YIN, numpy) + semitone shift / live smoothing for pitch matching
 voice_trainer.py Train this voice: dataset prep, background job (state, resume, cancel), trained-model selection
 train_queue.py   Training queue: one job at a time, auto-start, persistence in data/training/queue.json

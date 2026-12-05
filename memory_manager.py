@@ -1,6 +1,7 @@
-"""Idle memory management for Phantom Voices (1.4.1).
+"""Idle memory management for Phantom Voices (1.4.1, preload switch 1.4.8).
 
-* MemorySettings: 'Free memory when idle' (default on) and the idle time, saved to data/memory-settings.json.
+* MemorySettings: 'Preload models at startup' (default on), 'Unload models after idle' (default off) and the idle time,
+  saved to data/memory-settings.json.
 * IdleReaper: a small background thread that frees models that have not been used for the idle time. Resources
   are free-able things (the XTTS process, the FreeVC process, the Seed-VC worker); each one says whether it is
   loaded, how long it has been idle and whether it is busy right now (a Live session, a training job, a request).
@@ -19,8 +20,9 @@ import time
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-IDLE_CHOICES = (1, 2, 5, 10, 30)
-DEFAULTS = {"free_when_idle": True, "idle_minutes": 5}
+IDLE_CHOICES = (1, 2, 5, 10, 15, 30, 60)      # the Settings page offers 15 / 30 / 60; the shorter ones stay valid for saved files
+# 1.4.8: models are preloaded at startup and kept; "free when idle" is now opt-in (Off by default, 15 / 30 / 60 min)
+DEFAULTS = {"free_when_idle": False, "idle_minutes": 15, "preload_at_startup": True}
 
 
 class MemorySettings:
@@ -33,8 +35,9 @@ class MemorySettings:
     def sanitize(d: dict | None) -> dict:
         d = d if isinstance(d, dict) else {}
         out = dict(DEFAULTS)
-        if isinstance(d.get("free_when_idle"), bool):
-            out["free_when_idle"] = d["free_when_idle"]
+        for key in ("free_when_idle", "preload_at_startup"):
+            if isinstance(d.get(key), bool):
+                out[key] = d[key]
         try:
             m = int(d.get("idle_minutes", DEFAULTS["idle_minutes"]))
             if m in IDLE_CHOICES:
@@ -58,8 +61,8 @@ class MemorySettings:
         for k, v in (changes or {}).items():
             if k not in DEFAULTS or v is None:
                 continue
-            if k == "free_when_idle" and not isinstance(v, bool):
-                raise ValueError("free_when_idle must be true or false")
+            if k in ("free_when_idle", "preload_at_startup") and not isinstance(v, bool):
+                raise ValueError(f"{k} must be true or false")
             if k == "idle_minutes" and (isinstance(v, bool) or v not in IDLE_CHOICES):
                 raise ValueError("idle_minutes must be one of " + ", ".join(str(c) for c in IDLE_CHOICES))
             cur[k] = v

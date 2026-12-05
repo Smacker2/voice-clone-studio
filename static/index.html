@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="favicon.png" sizes="64x64">
 <link rel="icon" type="image/x-icon" href="favicon.ico">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=1.4.7">
+<link rel="stylesheet" href="style.css?v=1.4.8">
 <script>try{var t=localStorage.getItem("pvTheme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 </head>
 <body>
@@ -155,9 +155,14 @@
           <ul class="mem-parts" id="memParts"></ul>
           <p class="muted small" id="memGpu"></p>
           <div class="vc-row">
-            <label class="ex-opt"><input type="checkbox" id="memIdleToggle" checked> Free memory when idle</label>
-            <select id="memIdleMin" aria-label="Free memory after this much idle time"></select>
-            <span class="muted small">Unloads unused voice models (and the Seed-VC worker's GPU memory) after this long. Never while Live is running or a voice is training. The next use loads them again, which takes longer the first time.</span>
+            <label class="ex-opt"><input type="checkbox" id="preloadToggle" checked> Preload models at startup</label>
+            <button type="button" class="btn small" id="preloadNow" title="Loads the Live voice models now, without waiting for the next start.">Load models now</button>
+            <span class="muted small">Loads the Live voice models (and your last voice) in the background a moment after the app opens, so Live starts quickly. They stay in your graphics card's memory (about 1.5 GB) while the app is open.</span>
+          </div>
+          <div class="vc-row">
+            <label class="ex-opt" for="memIdleMin">Unload models after idle</label>
+            <select id="memIdleMin" aria-label="Unload the voice models after this much idle time"></select>
+            <span class="muted small">Off by default. When set, unused models (and the Seed-VC worker's GPU memory) are freed after this long. Never while Live is running or a voice is training. The next use loads them again.</span>
           </div>
           <p class="muted small" id="memNote"></p>
         </div>
@@ -832,7 +837,7 @@
     <p>Powered by Coqui XTTS-v2 (CPML license, non-commercial), FreeVC and, on NVIDIA GPUs, Seed-VC (GPL-3.0, downloaded on first use). Only clone voices you have permission to use.</p>
   </footer>
 </main>
-<script src="micpick.js?v=1.4.7"></script>
-<script src="app.js?v=1.4.7"></script>
+<script src="micpick.js?v=1.4.8"></script>
+<script src="app.js?v=1.4.8"></script>
 </body>
 </html>

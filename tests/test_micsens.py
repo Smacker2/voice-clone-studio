@@ -288,7 +288,7 @@ def test_persistence_and_api():
     ok("ui: JS binds gain / threshold / calibrate and applies capture constraints through openMic",
        "paintMicSens" in js and "runCalibrate" in js and "micConstraints" in js and "/api/mic-calibrate" in js
        and "restartLiveMic" in js)
-    ok("ui: assets are versioned for 1.4.7", "style.css?v=1.4.7" in html and "app.js?v=1.4.7" in html)
+    ok("ui: assets are versioned for 1.4.8", "style.css?v=1.4.8" in html and "app.js?v=1.4.8" in html)
 
 
 def main() -> int:

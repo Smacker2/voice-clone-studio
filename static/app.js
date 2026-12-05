@@ -3,10 +3,12 @@
   const cfg = { audio_exts: [".wav",".mp3",".m4a",".aac",".ogg",".oga",".opus",".flac",".webm",".weba",".wma"],
                 video_exts: [".mp4",".webm",".mov",".avi"], max_sample_seconds: 30, max_text_chars: 1000 };
   let sample = null;          // the ACTIVE voice from the catalog (or null)
-  let modelReady = false, busy = false, generating = false;
+  let modelReady = false, busy = false, generating = false, preloading = false;
 
   // ------------------------------------------------------------------ status
   function setPill(el, textEl, cls, text) { el.className = "pill " + cls; textEl.textContent = text; }
+  let statusTimer = 0;
+  function pollStatusSoon() { clearTimeout(statusTimer); statusTimer = setTimeout(pollStatus, 300); }
   async function pollStatus() {
     try {
       const s = await (await fetch("/api/status")).json();
@@ -21,7 +23,12 @@
       else if (s.status === "error") showBanner("The voice model failed to load: " + s.error);
       else hideBanner();
       if (!s.youtube) { $("ytBtn").disabled = true; $("ytBtn").title = "yt-dlp is not installed"; }
-      if (generating && s.status === "loading") setPill($("modelPill"), $("modelPillText"), "loading", s.message || "Loading the model…");
+      const pre = s.preload || {};
+      preloading = pre.state === "waiting" || pre.state === "loading";
+      $("modelPill").title = pre.state === "error" ? "Preload problem: " + (pre.error || "") : "";
+      if (preloading && !generating) setPill($("modelPill"), $("modelPillText"), "loading", pre.message || "Loading models…");
+      else if (!generating && pre.state === "ready" && pre.models_loaded && s.status !== "error") setPill($("modelPill"), $("modelPillText"), "ready", "Ready");
+      else if (generating && s.status === "loading") setPill($("modelPill"), $("modelPillText"), "loading", s.message || "Loading the model…");
       else if (generating) setPill($("modelPill"), $("modelPillText"), "generating", "Generating…");
       else if (s.status === "ready") setPill($("modelPill"), $("modelPillText"), "ready", "Model ready");
       else if (s.status === "idle") setPill($("modelPill"), $("modelPillText"), "ready", "Model ready (loads on use)");
@@ -33,7 +40,8 @@
       setPill($("modelPill"), $("modelPillText"), "error", "Server unreachable");
     }
     updateGen();
-    setTimeout(pollStatus, modelReady ? 8000 : 1500);
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(pollStatus, modelReady && !preloading ? 8000 : 1500);
   }
   function showBanner(t) { $("banner").textContent = t; $("banner").hidden = false; }
   function hideBanner() { $("banner").hidden = true; }
@@ -1401,10 +1409,15 @@
       ? "GPU memory: " + fmtMb(g.used_mb) + " of " + fmtMb(g.total_mb) + " in use by all programs" +
         (g.per_process ? "; this app " + fmtMb(g.app_mb) : "; this app's share is not reported by the Windows driver")
       : "No NVIDIA GPU memory reading available.";
-    $("memIdleToggle").checked = !!set.free_when_idle;
+    $("preloadToggle").checked = !!set.preload_at_startup;
     const sel = $("memIdleMin");
-    if (!sel.options.length) set.idle_choices.forEach(c => sel.add(new Option(c + (c === 1 ? " minute" : " minutes"), c)));
-    sel.value = String(set.idle_minutes); sel.disabled = !set.free_when_idle;
+    if (!sel.options.length) {
+      sel.add(new Option("Off", "0"));
+      [15, 30, 60].forEach(c => sel.add(new Option(c + " minutes", c)));
+    }
+    // a value saved by an older version (1, 2, 5, 10 min) is still shown
+    if (set.free_when_idle && ![...sel.options].some(o => o.value === String(set.idle_minutes))) sel.add(new Option(set.idle_minutes + (set.idle_minutes === 1 ? " minute" : " minutes"), set.idle_minutes));
+    sel.value = set.free_when_idle ? String(set.idle_minutes) : "0";
     const ev = (m.events || []).slice(-1)[0];
     $("memNote").textContent = memMsg || (ev ? "Last freed: " + ev.resource + " (" + ev.why + ", " + fmtIdle(ev.ago_s) + " ago)." : "");
   }
@@ -1419,8 +1432,17 @@
     try { memMsg = ""; paintMemory(await api("/api/memory/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) })); }
     catch (e) { memMsg = e.message; pollMemory(); }
   }
-  $("memIdleToggle").onchange = () => saveMemory({ free_when_idle: $("memIdleToggle").checked });
-  $("memIdleMin").onchange = () => saveMemory({ idle_minutes: parseInt($("memIdleMin").value, 10) });
+  $("preloadToggle").onchange = () => saveMemory({ preload_at_startup: $("preloadToggle").checked });
+  $("memIdleMin").onchange = () => {
+    const m = parseInt($("memIdleMin").value, 10);
+    saveMemory(m > 0 ? { free_when_idle: true, idle_minutes: m } : { free_when_idle: false });
+  };
+  $("preloadNow").onclick = async () => {
+    $("preloadNow").disabled = true;
+    try { await api("/api/preload/run", { method: "POST" }); memMsg = ""; } catch (e) { memMsg = e.message; }
+    setTimeout(() => { $("preloadNow").disabled = false; }, 1500);
+    pollStatusSoon();
+  };
   $("memFree").onclick = async () => {
     $("memFree").disabled = true;
     try {

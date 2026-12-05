@@ -85,10 +85,10 @@ def fake_proc(name, clock=None, **kw):
 def test_settings():
     p = TMPROOT / "ms" / "memory-settings.json"
     s = mm.MemorySettings(p)
-    ok("settings: default is Free memory when idle ON, 5 minutes", s.get() == {"free_when_idle": True, "idle_minutes": 5}, s.get())
+    ok("settings: default is preload ON, unload after idle OFF (15 min when switched on)", s.get() == {"free_when_idle": False, "idle_minutes": 15, "preload_at_startup": True}, s.get())
     s.update({"idle_minutes": 10, "free_when_idle": False})
     s2 = mm.MemorySettings(p)
-    ok("settings: saved and re-read by a new instance", s2.get() == {"free_when_idle": False, "idle_minutes": 10}, s2.get())
+    ok("settings: saved and re-read by a new instance", s2.get() == {"free_when_idle": False, "idle_minutes": 10, "preload_at_startup": True}, s2.get())
     for bad in ({"idle_minutes": 7}, {"idle_minutes": True}, {"free_when_idle": "yes"}):
         try:
             s.update(bad); raised = False
@@ -99,7 +99,7 @@ def test_settings():
     ok("settings: corrupt file falls back to defaults", mm.MemorySettings(p).get() == mm.DEFAULTS)
     p.write_text(json.dumps({"free_when_idle": 1, "idle_minutes": 999}))
     ok("settings: hand-edited junk is sanitised", mm.MemorySettings(p).get() == mm.DEFAULTS)
-    ok("settings: public lists the idle choices", mm.MemorySettings(p).public()["idle_choices"] == [1, 2, 5, 10, 30])
+    ok("settings: public lists the idle choices", mm.MemorySettings(p).public()["idle_choices"] == [1, 2, 5, 10, 15, 30, 60])
 
 
 # ------------------------------------------------------------------ reaper (fake clock)
@@ -118,6 +118,7 @@ def mk_resource(name, st):
 
 def test_reaper():
     cfg = mm.MemorySettings(TMPROOT / "rs" / "s.json")
+    cfg.update({"free_when_idle": True, "idle_minutes": 5})     # 1.4.8: off by default, so switch it on here
     a = {"loaded": True, "idle": 0.0}
     b = {"loaded": True, "idle": 0.0}
     c = {"loaded": False, "idle": 999.0}
@@ -331,7 +332,7 @@ def test_server():
     m = c.get("/api/memory").json()
     ok("server: /api/memory shape", {"settings", "app_mb", "total_mb", "parts", "gpu"} <= set(m) and [p["name"] for p in m["parts"]] == ["xtts", "vc", "seedvc"], list(m))
     ok("server: nothing loaded at idle", not any(p["loaded"] for p in m["parts"]) and m["app_mb"] > 5)
-    ok("server: default settings reported", m["settings"]["free_when_idle"] is True and m["settings"]["idle_minutes"] == 5)
+    ok("server: default settings reported", m["settings"]["free_when_idle"] is False and m["settings"]["idle_minutes"] == 15 and m["settings"]["preload_at_startup"] is True)
     r = c.post("/api/memory/settings", json={"idle_minutes": 10, "free_when_idle": False})
     ok("server: settings saved", r.status_code == 200 and r.json()["settings"]["idle_minutes"] == 10 and r.json()["settings"]["free_when_idle"] is False)
     r = c.post("/api/memory/settings", json={"idle_minutes": 7})
